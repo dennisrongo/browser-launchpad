@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const extensionPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
+const extensionPath = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  process.env.E2E_DIST ?? 'dist'
+)
 
 const BLOCKED_RESOURCE = /Failed to load resource: net::ERR_BLOCKED_BY_CLIENT/
 
@@ -85,7 +89,7 @@ export const test = base.extend<Fixtures>({
         description: `context.close() did not return within ${CLOSE_TIMEOUT_MS} ms; browser killed, close() ${settled ? 'then returned' : 'still pending 5 s later'}`,
       })
     }
-    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 })
   },
 
   extensionId: async ({ context }, use) => {

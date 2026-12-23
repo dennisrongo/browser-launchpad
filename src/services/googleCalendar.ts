@@ -1,11 +1,30 @@
+import type { CalendarEvent } from '../types'
 import { logger } from '../utils/logger'
-import type { CalendarEvent, GoogleCalendar } from '../types'
-import { GoogleAuthError, authorizeGoogle, getGoogleAccessToken, reconnectGoogle, throwForBadResponse } from './googleAuth'
+import {
+  authorizeGoogle,
+  getGoogleAccessToken,
+  invalidateGoogleToken,
+  reconnectGoogle,
+  throwForBadResponse,
+} from './googleAuth'
 
-export const CALENDAR_SCOPES = [
+const CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/calendar.events.readonly',
 ]
+
+interface ApiEventTime {
+  date?: string
+  dateTime?: string
+}
+
+interface ApiEvent {
+  id: string
+  summary?: string
+  colorId?: string
+  start: ApiEventTime
+  end: ApiEventTime
+}
 
 export function initiateGoogleCalendarAuth(): Promise<string> {
   return authorizeGoogle(CALENDAR_SCOPES)
@@ -15,117 +34,93 @@ export function reconnectGoogleCalendar(): Promise<string> {
   return reconnectGoogle(CALENDAR_SCOPES)
 }
 
-export function getCalendarAccessToken(): Promise<string> {
-  return getGoogleAccessToken(CALENDAR_SCOPES)
-}
-
-export async function fetchGoogleCalendars(accessToken: string): Promise<GoogleCalendar[]> {
-  const response = await fetch(
-    'https://www.googleapis.com/calendar/v3/users/me/calendarList?minAccessRole=reader',
-    {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    }
-  )
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to fetch calendars')
+/** Sends a request to a Google API. A cached token that Google no longer accepts is replaced once. */
+export async function googleFetch(
+  scopes: string[],
+  url: string,
+  failureLabel: string,
+  init?: RequestInit
+): Promise<Response> {
+  const send = async () => {
+    const token = await getGoogleAccessToken(scopes)
+    const response = await fetch(url, { ...init, headers: { ...init?.headers, Authorization: `Bearer ${token}` } })
+    return { token, response }
   }
 
-  const data = await response.json()
+  let { token, response } = await send()
+  if (response.status === 401) {
+    await invalidateGoogleToken(token)
+    ;({ token, response } = await send())
+  }
+  return response.ok ? response : throwForBadResponse(response, token, failureLabel)
+}
 
-  return data.items.map((item: any) => ({
+/** Loads a Google API list, following every page of it. */
+export async function fetchAllItems<T>(
+  scopes: string[],
+  url: string,
+  params: Record<string, string>,
+  failureLabel: string
+): Promise<T[]> {
+  const query = new URLSearchParams(params)
+  const items: T[] = []
+  let nextPageToken: string | undefined
+  do {
+    if (nextPageToken) query.set('pageToken', nextPageToken)
+    const response = await googleFetch(scopes, `${url}?${query}`, failureLabel)
+    const page: { items?: T[]; nextPageToken?: string } = await response.json()
+    items.push(...(page.items ?? []))
+    nextPageToken = page.nextPageToken
+  } while (nextPageToken)
+  return items
+}
+
+async function fetchCalendarEvents(calendarId: string, start: Date, end: Date): Promise<CalendarEvent[]> {
+  const items = await fetchAllItems<ApiEvent>(
+    CALENDAR_SCOPES,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
+    {
+      timeMin: start.toISOString(),
+      timeMax: end.toISOString(),
+      singleEvents: 'true',
+      orderBy: 'startTime',
+      maxResults: '2500',
+    },
+    'Failed to fetch events'
+  )
+
+  return items.map((item) => ({
     id: item.id,
-    summary: item.summary,
-    primary: item.primary,
-    backgroundColor: item.backgroundColor,
+    title: item.summary || 'Untitled event',
+    start: item.start.dateTime ?? item.start.date ?? '',
+    end: item.end.dateTime ?? item.end.date ?? '',
+    allDay: !!item.start.date,
+    colorId: item.colorId,
+    calendarId,
   }))
 }
 
+/** Fails only when no calendar could be loaded; otherwise tells how many are missing. */
 export async function fetchGoogleEvents(
-  accessToken: string,
   calendarIds: string[],
   start: Date,
   end: Date
-): Promise<CalendarEvent[]> {
-  if (calendarIds.length === 0) {
-    return []
+): Promise<{ events: CalendarEvent[]; failedCalendars: number }> {
+  const results = await Promise.allSettled(calendarIds.map((id) => fetchCalendarEvents(id, start, end)))
+  const failures = results.filter((result) => result.status === 'rejected')
+  if (failures.length === calendarIds.length) throw failures[0].reason
+  failures.forEach((failure) => logger.error('Failed to fetch events of a calendar:', failure.reason))
+
+  return {
+    events: results.flatMap((result) => (result.status === 'fulfilled' ? result.value : [])),
+    failedCalendars: failures.length,
   }
-
-  const timeMin = start.toISOString()
-  const timeMax = end.toISOString()
-
-  const events: CalendarEvent[] = []
-
-  for (const calendarId of calendarIds) {
-    try {
-      const response = await fetch(
-        `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?` +
-          new URLSearchParams({
-            timeMin,
-            timeMax,
-            singleEvents: 'true',
-            orderBy: 'startTime',
-            maxResults: '250',
-          }),
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-          },
-        }
-      )
-
-      if (response.status === 401) {
-        return throwForBadResponse(response, accessToken, 'Failed to fetch events')
-      }
-
-      if (!response.ok) {
-        logger.error(`Failed to fetch events for calendar ${calendarId}:`, response.status)
-        continue
-      }
-
-      const data = await response.json()
-
-      for (const item of data.items || []) {
-        const isAllDay = !!item.start.date
-        events.push({
-          id: item.id,
-          title: item.summary || 'Untitled Event',
-          start: item.start.dateTime || item.start.date,
-          end: item.end.dateTime || item.end.date,
-          allDay: isAllDay,
-          colorId: item.colorId,
-          calendarId,
-        })
-      }
-    } catch (error) {
-      if (error instanceof GoogleAuthError) throw error
-      logger.error(`Error fetching events for calendar ${calendarId}:`, error)
-    }
-  }
-
-  return events
 }
 
-export async function disconnectGoogleCalendar(): Promise<void> {
+export async function disconnectGoogle(): Promise<void> {
   try {
-    const token = await getCalendarAccessToken().catch(() => null)
-
-    if (token) {
-      try {
-        await chrome.identity.removeCachedAuthToken({ token })
-      } catch (error) {
-        logger.error('Error removing cached Google Calendar token:', error)
-      }
-    }
-
-    try {
-      await chrome.identity.clearAllCachedAuthTokens()
-    } catch (error) {
-      logger.error('Error clearing cached Google auth tokens:', error)
-    }
+    await chrome.identity.clearAllCachedAuthTokens()
   } catch (error) {
-    logger.error('Error disconnecting Google Calendar:', error)
+    logger.error('Error clearing cached Google auth tokens:', error)
   }
 }

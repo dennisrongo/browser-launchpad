@@ -2,35 +2,30 @@ import type { Page, Settings, TombstoneStore, Widget } from '../types'
 
 import { logger } from '../utils/logger'
 import {
-  getTombstones,
-  isTombstonedNewerThan,
-  mergeTombstoneStores,
-  setTombstones,
-} from './tombstones'
-import {
   clearGrantedScopes,
+  getGrantedScopes,
   getManifestScopes,
   isReauthRequiredError,
   setGrantedScopes,
 } from '../utils/authScopes'
-import {
-  mergeVersionedBlob,
-  toVersionedBlob,
-} from '../utils/versionedBlob'
-import { widgetAuxKeys } from './storage'
+import { dropRetiredWidgets } from '../utils/retiredWidgets'
+import { stableStringify } from '../utils/stableStringify'
+import { mergeVersionedBlob, toVersionedBlob } from '../utils/versionedBlob'
 import { withTabRestore } from './googleAuth'
+import { widgetAuxKeys, withStorageLock } from './storage'
+import { isTombstonedNewerThan, mergeTombstoneStores, TOMBSTONE_KEY } from './tombstones'
 
 const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.appdata'
-const GOOGLE_DRIVE_CONFIG_KEY = 'google_drive_config'
 const GOOGLE_DRIVE_SYNC_STATE_KEY = 'google_drive_sync_state'
 const GOOGLE_DRIVE_SYNC_FILE_NAME = 'browser-launchpad-sync.json'
 const GOOGLE_DRIVE_SYNC_VERSION = '2.0.0'
+const REQUEST_TIMEOUT_MS = 120_000
+const EPOCH = new Date(0).toISOString()
 const GOOGLE_DRIVE_MANIFEST_CLIENT_ID_PLACEHOLDER =
   'REPLACE_WITH_GOOGLE_EXTENSION_CLIENT_ID.apps.googleusercontent.com'
 
 const DEFAULT_GOOGLE_DRIVE_SYNC_STATE: GoogleDriveSyncState = {
   lastSyncedAt: null,
-  lastRestoredAt: null,
   lastError: null,
   syncFileId: null,
 }
@@ -45,8 +40,9 @@ interface GoogleDriveFileListResponse {
   files?: GoogleDriveFile[]
 }
 
-interface GoogleOAuthErrorResponse {
-  error?: string
+// OAuth endpoints answer with a string, the Drive API with an object.
+interface GoogleErrorResponse {
+  error?: string | { message?: string }
   error_description?: string
 }
 
@@ -54,10 +50,6 @@ interface GoogleDriveSyncFileResponse {
   id: string
   name?: string
   modifiedTime?: string
-}
-
-export interface GoogleDriveConfig {
-  autoSyncEnabled: boolean
 }
 
 export interface GoogleDriveManifestConfig {
@@ -68,7 +60,6 @@ export interface GoogleDriveManifestConfig {
 
 export interface GoogleDriveSyncState {
   lastSyncedAt: string | null
-  lastRestoredAt: string | null
   lastError: string | null
   syncFileId: string | null
 }
@@ -86,81 +77,23 @@ export interface GoogleDriveSyncPayload {
   }
 }
 
-function setStorageValue(items: Record<string, unknown>): Promise<void> {
-  return new Promise((resolve, reject) => {
-    try {
-      chrome.storage.local.set(items, () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message))
-          return
-        }
-
-        resolve()
-      })
-    } catch (error) {
-      reject(error)
-    }
-  })
+interface SyncData {
+  pages: Page[]
+  settings: Settings
+  separateStore: Record<string, unknown>
+  tombstones: TombstoneStore
 }
 
-function getStorageValue<T>(keys: string | string[]): Promise<T> {
-  return new Promise((resolve, reject) => {
-    try {
-      chrome.storage.local.get(keys, (result) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message))
-          return
-        }
-
-        resolve(result as T)
-      })
-    } catch (error) {
-      reject(error)
-    }
-  })
-}
-
-function removeStorageValue(keys: string | string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    try {
-      chrome.storage.local.remove(keys, () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message))
-          return
-        }
-
-        resolve()
-      })
-    } catch (error) {
-      reject(error)
-    }
-  })
-}
+type LocalData = Omit<SyncData, 'settings'> & { settings?: Settings; isFirstSync: boolean }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
 function isPage(value: unknown): value is Page {
-  if (!isRecord(value) || !Array.isArray(value.widgets)) {
-    return false
-  }
-
   return (
-    typeof value.id === 'string' &&
-    typeof value.name === 'string' &&
-    typeof value.order === 'number' &&
-    typeof value.created_at === 'string' &&
-    typeof value.updated_at === 'string'
-  )
-}
-
-function isPageLoose(value: unknown): value is Page {
-  if (!isRecord(value) || !Array.isArray(value.widgets)) {
-    return false
-  }
-
-  return (
+    isRecord(value) &&
+    Array.isArray(value.widgets) &&
     typeof value.id === 'string' &&
     typeof value.name === 'string' &&
     typeof value.order === 'number' &&
@@ -206,7 +139,7 @@ function isGoogleDriveSyncPayload(value: unknown): value is GoogleDriveSyncPaylo
     if (data.pages.length === 0) {
       return false
     }
-    if (!data.pages.every(isPageLoose)) {
+    if (!data.pages.every(isPage)) {
       return false
     }
     if (data.separateStore !== undefined && !isRecord(data.separateStore)) {
@@ -227,8 +160,9 @@ async function parseGoogleError(response: Response): Promise<string> {
   const text = await response.text()
 
   try {
-    const parsed = JSON.parse(text) as GoogleOAuthErrorResponse
-    return parsed.error_description || parsed.error || text || 'Unknown Google API error'
+    const { error, error_description } = JSON.parse(text) as GoogleErrorResponse
+    const message = typeof error === 'string' ? error : error?.message
+    return error_description || message || text || 'Unknown Google API error'
   } catch {
     return text || 'Unknown Google API error'
   }
@@ -291,11 +225,7 @@ async function invalidateAuthToken(token: string): Promise<void> {
   }
 }
 
-async function googleDriveRequest(
-  url: string,
-  init: RequestInit = {},
-  retryOnUnauthorized = true
-): Promise<Response> {
+async function googleDriveRequest(url: string, init: RequestInit = {}): Promise<Response> {
   const token = await getAuthToken(false)
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${token}`)
@@ -303,9 +233,10 @@ async function googleDriveRequest(
   let response = await fetch(url, {
     ...init,
     headers,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
 
-  if (response.status === 401 && retryOnUnauthorized) {
+  if (response.status === 401) {
     await invalidateAuthToken(token)
 
     const freshToken = await getAuthToken(false)
@@ -315,6 +246,7 @@ async function googleDriveRequest(
     response = await fetch(url, {
       ...init,
       headers: retryHeaders,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
   }
 
@@ -404,9 +336,9 @@ async function uploadGoogleDriveSyncFile(
   return (await response.json()) as GoogleDriveSyncFileResponse
 }
 
-async function downloadGoogleDriveSyncPayload(
-  fileId: string
-): Promise<GoogleDriveSyncPayload> {
+// Returns null when the file holds something else than a backup. Any request
+// that fails throws instead, so it can never be taken for an empty Drive.
+async function downloadSyncData(fileId: string): Promise<SyncData | null> {
   const url = new URL(`https://www.googleapis.com/drive/v3/files/${fileId}`)
   url.searchParams.set('alt', 'media')
 
@@ -416,330 +348,168 @@ async function downloadGoogleDriveSyncPayload(
     throw new Error(await parseGoogleError(response))
   }
 
-  const data = (await response.json()) as unknown
-
-  if (!isGoogleDriveSyncPayload(data)) {
-    throw new Error('The Google Drive sync file is not valid for Browser Launchpad.')
+  const text = await response.text()
+  let payload: unknown = null
+  try {
+    payload = JSON.parse(text)
+  } catch (error) {
+    logger.warn('The Google Drive sync file is not valid JSON', error)
   }
 
-  // v2 payloads store full (scrubbed) pages; v1 legacy payloads store bookmarkPages only.
-  if (Array.isArray(data.data.pages)) {
-    return {
-      ...data,
-      data: {
-        ...data.data,
-        pages: preparePagesForSync(data.data.pages),
-      },
-    }
+  if (!isGoogleDriveSyncPayload(payload)) {
+    logger.warn('The Google Drive sync file is not valid for Browser Launchpad.')
+    return null
   }
 
-  return data
-}
-
-const SEPARATE_STORE_KEY_PATTERNS = [
-  /^notes-notes-/,
-  /^todo-list-todo-widget-/,
-  /^pomodoro-history-/,
-]
-
-function isSafeSeparateStoreKey(key: string): boolean {
-  return SEPARATE_STORE_KEY_PATTERNS.some((pattern) => pattern.test(key))
-}
-
-function deriveSeparateStoreKeys(pages: Page[]): string[] {
-  const keys: string[] = []
-
-  for (const page of pages) {
-    for (const widget of page.widgets) {
-      if (widget.type === 'notes') {
-        // Keyed on widget.id (stable across renames). Falls back to the
-        // legacy title-based key so older backups still restore correctly.
-        keys.push(widgetAuxKeys.notes(widget.id))
-        if (widget.title) {
-          keys.push(widgetAuxKeys.notesLegacy(widget.title))
-        }
-      } else if (widget.type === 'todo') {
-        keys.push(widgetAuxKeys.todo(widget.id))
-        if (widget.title) {
-          keys.push(widgetAuxKeys.todoLegacy(widget.title))
-        }
-      } else if (widget.type === 'pomodoro') {
-        keys.push(widgetAuxKeys.pomodoroHistory(widget.id))
-      }
-    }
-  }
-
-  return keys
-}
-
-async function readSeparateStore(pages: Page[]): Promise<Record<string, unknown>> {
-  const keys = deriveSeparateStoreKeys(pages)
-  if (keys.length === 0) {
-    return {}
-  }
-
-  const result = await getStorageValue<Record<string, unknown>>(keys)
-  const store: Record<string, unknown> = {}
-
-  for (const key of keys) {
-    if (result[key] !== undefined) {
-      store[key] = result[key]
-    }
-  }
-
-  return store
-}
-
-async function getLocalSyncData(): Promise<GoogleDriveSyncPayload['data']> {
-  const result = await getStorageValue<{
-    pages?: Page[]
-    settings?: Settings
-  }>(['pages', 'settings'])
-
-  if (!result.settings || !isSettings(result.settings)) {
-    throw new Error('Settings are not available yet. Save your settings and try again.')
-  }
-
-  const pages = Array.isArray(result.pages) ? result.pages : []
-  const preparedPages = preparePagesForSync(pages)
-  const separateStore = await readSeparateStore(pages)
-  const tombstones = await getTombstones()
-
+  const { pages, bookmarkPages = [], settings, separateStore = {}, tombstones = {} } = payload.data
   return {
-    pages: preparedPages,
-    settings: result.settings,
+    // v1 pages list only the bookmark widgets, so they must not decide the layout.
+    pages: preparePagesForSync(
+      dropRetiredWidgets(pages ?? bookmarkPages.map((page) => ({ ...page, layout_updated_at: EPOCH })))
+    ),
+    settings,
     separateStore,
     tombstones,
   }
 }
 
-function buildSyncPayload(data: GoogleDriveSyncPayload['data']): GoogleDriveSyncPayload {
+async function findCloudData(): Promise<{ fileId?: string; cloud: SyncData | null }> {
+  const file = await findGoogleDriveSyncFile()
+  return { fileId: file?.id, cloud: file && (await downloadSyncData(file.id)) }
+}
+
+// The title-based keys come from older versions. Widgets read them only while
+// their id-based key does not exist.
+function getSeparateStoreKeys({ id, title, type }: Widget): string[] {
+  switch (type) {
+    case 'notes':
+      return [widgetAuxKeys.notes(id), widgetAuxKeys.notesLegacy(title)]
+    case 'todo':
+      return [widgetAuxKeys.todo(id), widgetAuxKeys.todoLegacy(title)]
+    case 'pomodoro':
+      return [widgetAuxKeys.pomodoroHistory(id)]
+    default:
+      return []
+  }
+}
+
+async function readLocalData(cloudPages: Page[] = []): Promise<LocalData> {
+  const stored = await chrome.storage.local.get(['pages', 'settings', TOMBSTONE_KEY, GOOGLE_DRIVE_SYNC_STATE_KEY])
+  const pages = (stored.pages ?? []) as Page[]
+  const storeKeys = [...pages, ...cloudPages].flatMap(({ widgets }) => widgets.flatMap(getSeparateStoreKeys))
+
   return {
-    version: GOOGLE_DRIVE_SYNC_VERSION,
-    syncedAt: new Date().toISOString(),
-    data,
+    pages,
+    settings: stored.settings as Settings | undefined,
+    separateStore: await chrome.storage.local.get(storeKeys),
+    tombstones: (stored[TOMBSTONE_KEY] ?? {}) as TombstoneStore,
+    isFirstSync: !(stored[GOOGLE_DRIVE_SYNC_STATE_KEY] as GoogleDriveSyncState | undefined)?.lastSyncedAt,
   }
 }
 
-function isNewer(a: Widget, b: Widget): boolean {
-  const aTime = a.updated_at ? Date.parse(a.updated_at) : NaN
-  const bTime = b.updated_at ? Date.parse(b.updated_at) : NaN
+const timeOf = (timestamp: string | undefined) => Date.parse(timestamp ?? '') || 0
 
-  if (Number.isNaN(aTime) && Number.isNaN(bTime)) return true
-  if (Number.isNaN(aTime)) return false
-  if (Number.isNaN(bTime)) return true
+const getLayoutTime = (page: Page) => page.layout_updated_at ?? page.updated_at
 
-  return aTime >= bTime
+// Every tie goes to the cloud copy: all devices see the same one, so they agree.
+const isCloudNewer = (cloudTime: string | undefined, localTime: string | undefined) =>
+  timeOf(cloudTime) >= timeOf(localTime)
+
+const compareIds = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+
+// Page fields and widget content are last-write-wins by updated_at. The layout
+// (column and order of all widgets) is merged as a whole: mixing two layouts
+// would shuffle the page. Widgets the winning layout does not know go last in
+// their column, by id, so every device computes the same order.
+function mergePage(local: Page, cloud: Page): Page {
+  const layout = isCloudNewer(getLayoutTime(cloud), getLayoutTime(local)) ? cloud : local
+  const positions = new Map(
+    layout.widgets.map(({ id, column, order }, index) => [id, { column: column ?? 0, order: order ?? index, index }])
+  )
+
+  const widgets = new Map(local.widgets.map((widget) => [widget.id, widget]))
+  for (const widget of cloud.widgets) {
+    const existing = widgets.get(widget.id)
+    if (!existing || isCloudNewer(widget.updated_at, existing.updated_at)) widgets.set(widget.id, widget)
+  }
+
+  const placed = [...widgets.values()].map((widget) => ({
+    widget,
+    position: positions.get(widget.id) ?? { column: widget.column ?? 0, order: Number.MAX_SAFE_INTEGER, index: 0 },
+  }))
+  placed.sort(
+    (a, b) =>
+      a.position.column - b.position.column ||
+      a.position.order - b.position.order ||
+      a.position.index - b.position.index ||
+      compareIds(a.widget, b.widget)
+  )
+
+  return {
+    ...(isCloudNewer(cloud.updated_at, local.updated_at) ? cloud : local),
+    layout_updated_at: getLayoutTime(layout),
+    widgets: placed.map(({ widget, position }) => ({ ...widget, column: position.column })),
+  }
 }
 
-// Groups widgets by column and reassigns a dense, deterministic 0..n-1
-// `order` within each column. Widgets the layout authority knows about keep
-// their relative order from the authority; widgets it doesn't know about are
-// appended after, sorted by id so the result is identical no matter which
-// device (or which side's Map/Set iteration order) computes it.
-function finalizeWidgetOrder(
-  widgets: Widget[],
-  layoutPositionById: Map<string, { column: number; order: number }>
-): Widget[] {
-  const byColumn = new Map<number, Widget[]>()
-  for (const widget of widgets) {
-    const column = widget.column ?? 0
-    const bucket = byColumn.get(column)
-    if (bucket) {
-      bucket.push(widget)
-    } else {
-      byColumn.set(column, [widget])
+interface WidgetCopy {
+  page: Page
+  widget: Widget
+}
+
+const compareCopies = (a: WidgetCopy, b: WidgetCopy) =>
+  timeOf(a.widget.updated_at) - timeOf(b.widget.updated_at) ||
+  timeOf(getLayoutTime(a.page)) - timeOf(getLayoutTime(b.page)) ||
+  compareIds(a.page, b.page)
+
+// A widget moved to another page is still on its old page in the other copy of
+// the data. Its newest copy decides which page keeps it.
+function findNewestCopies(pages: Page[]): Map<string, WidgetCopy> {
+  const newest = new Map<string, WidgetCopy>()
+  for (const page of pages) {
+    for (const widget of page.widgets) {
+      const copy = { page, widget }
+      const other = newest.get(widget.id)
+      if (!other || compareCopies(copy, other) > 0) newest.set(widget.id, copy)
     }
   }
-
-  const columns = Array.from(byColumn.keys()).sort((a, b) => a - b)
-  const result: Widget[] = []
-  for (const column of columns) {
-    const columnWidgets = byColumn.get(column)!
-    result.push(
-      ...columnWidgets
-        .sort((a, b) => {
-          const aKnown = layoutPositionById.has(a.id)
-          const bKnown = layoutPositionById.has(b.id)
-          if (aKnown !== bKnown) return aKnown ? -1 : 1
-          if (aKnown && bKnown) return a.order - b.order
-          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
-        })
-        .map((widget, index) => ({ ...widget, order: index }))
-    )
-  }
-  return result
+  return newest
 }
 
-function mergePages(
-  existingPages: Page[],
-  syncedPages: Page[],
-  tombstones: TombstoneStore
-): Page[] {
-  const syncedPageMap = new Map(syncedPages.map((page) => [page.id, page]))
+// Absence is never a deletion: only a tombstone newer than the last edit
+// removes a page or a widget. Merging does not count as an edit, so it must
+// not touch updated_at, or it would beat real edits and tombstones.
+function mergePages(localPages: Page[], cloudPages: Page[], tombstones: TombstoneStore): Page[] {
+  const cloudById = new Map(cloudPages.map((page) => [page.id, page]))
+  const localIds = new Set(localPages.map(({ id }) => id))
+  const merged = [
+    ...localPages.map((page) => mergePage(page, cloudById.get(page.id) ?? page)),
+    ...cloudPages.filter(({ id }) => !localIds.has(id)).map((page) => mergePage(page, page)),
+  ]
 
-  // Merge local pages: drop any that are tombstoned newer than their own
-  // updated_at (deleted on this or another device more recently than edited).
-  // For pages present on both sides, merge widgets with the same tombstone
-  // rule applied per widget.
-  const mergedExistingPages = existingPages
+  const pages = merged.filter(({ id, updated_at }) => !isTombstonedNewerThan(tombstones, id, updated_at))
+  if (pages.length === 0 && merged.length > 0) {
+    // Two devices each deleted the page the other one kept. The app needs a
+    // page, so the last edited one outlives its tombstone.
+    const [last] = merged.sort((a, b) => timeOf(b.updated_at) - timeOf(a.updated_at) || compareIds(a, b))
+    pages.push({ ...last, updated_at: tombstones[last.id].deletedAt })
+  }
+
+  const newestCopies = findNewestCopies(pages)
+  return pages
     .map((page) => {
-      if (isTombstonedNewerThan(tombstones, page.id, page.updated_at)) {
-        return null
-      }
-
-      const syncedPage = syncedPageMap.get(page.id)
-
-      if (!syncedPage) {
-        // Page exists locally only. Keep it: it's a local addition the cloud
-        // hasn't seen, OR it survived the tombstone check above (so it was
-        // re-created after any deletion). Deletions only propagate via
-        // tombstones, not via absence.
-        return page
-      }
-
-      const localWidgetMap = new Map(page.widgets.map((w) => [w.id, w]))
-      const syncedWidgetMap = new Map(syncedPage.widgets.map((w) => [w.id, w]))
-      const widgetIds = new Set([...localWidgetMap.keys(), ...syncedWidgetMap.keys()])
-
-      // Layout is page-scoped coordinated state (column/order across many
-      // widgets). Merge it atomically: whichever side last changed the layout
-      // (by layout_updated_at, falling back to updated_at) wins the positions
-      // for the whole page. Without this, per-widget layout merging mixes one
-      // side's dragged positions with the other side's old bystander positions
-      // and produces a garbled layout.
-      const localLayoutTime = Date.parse(page.layout_updated_at ?? page.updated_at ?? '')
-      const syncedLayoutTime = Date.parse(syncedPage.layout_updated_at ?? syncedPage.updated_at ?? '')
-      const localLayoutWins = Number.isNaN(syncedLayoutTime)
-        ? true
-        : Number.isNaN(localLayoutTime)
-          ? false
-          : localLayoutTime >= syncedLayoutTime
-      const layoutSource = localLayoutWins ? page : syncedPage
-      const layoutPositionById = new Map(
-        layoutSource.widgets.map((w) => [w.id, { column: w.column, order: w.order }])
-      )
-
-      const mergedWidgets = Array.from(widgetIds)
-        .map((id) => {
-          if (isTombstonedNewerThan(tombstones, id, undefined)) {
-            // Widget is tombstoned with no competing timestamp on either side:
-            // it was deleted and not re-created. Drop it.
-            return null
-          }
-          const local = localWidgetMap.get(id)
-          const synced = syncedWidgetMap.get(id)
-
-          if (local && synced) {
-            // Content winner is per-widget (last-write-wins by updated_at).
-            const survivor = isNewer(synced, local) ? synced : local
-            if (isTombstonedNewerThan(tombstones, id, survivor.updated_at)) {
-              return null
-            }
-            // Override position with the layout authority's value if it knows
-            // about this widget (it should, since both sides have it).
-            const layoutPos = layoutPositionById.get(id)
-            if (layoutPos) {
-              return { ...survivor, column: layoutPos.column, order: layoutPos.order }
-            }
-            return survivor
-          }
-          // Widget exists on one side only: keep it (deletions are tombstone-
-          // driven, not absence-driven). Apply layout position if the layout
-          // authority has seen it (e.g. a new widget added then re-positioned
-          // on the layout-authority side).
-          const onlySide = synced ?? local ?? null
-          if (!onlySide) return null
-          const layoutPos = layoutPositionById.get(id)
-          if (layoutPos) {
-            return { ...onlySide, column: layoutPos.column, order: layoutPos.order }
-          }
-          return onlySide
+      const columnLengths = new Map<number, number>()
+      const widgets = page.widgets
+        .filter((widget) => newestCopies.get(widget.id)?.widget === widget)
+        .filter(({ id, updated_at }) => !isTombstonedNewerThan(tombstones, id, updated_at))
+        .map((widget) => {
+          const order = columnLengths.get(widget.column) ?? 0
+          columnLengths.set(widget.column, order + 1)
+          return { ...widget, order }
         })
-        .filter((widget): widget is Widget => widget !== null && widget !== undefined)
-
-      // Widgets the layout authority didn't know about (e.g. added on the
-      // other side after the authority's last layout change) still carry
-      // their own stale column/order at this point. Re-normalize per column
-      // so positions never collide and — critically — so every device
-      // computes the exact same dense 0..n-1 ordering from the same merged
-      // widget set, instead of depending on Map/Set iteration order.
-      const finalWidgets = finalizeWidgetOrder(mergedWidgets, layoutPositionById)
-
-      const newerPage = isNewerPage(syncedPage, page) ? syncedPage : page
-
-      return {
-        ...newerPage,
-        updated_at: new Date().toISOString(),
-        widgets: finalWidgets,
-      }
+      return { ...page, widgets }
     })
-    .filter((page): page is Page => page !== null)
-
-  // Add cloud-only pages, respecting tombstones.
-  const existingPageIds = new Set(existingPages.map((page) => page.id))
-  const newPages = syncedPages.filter(
-    (page) =>
-      !existingPageIds.has(page.id) &&
-      !isTombstonedNewerThan(tombstones, page.id, page.updated_at)
-  )
-
-  return [...mergedExistingPages, ...newPages].sort(
-    (left, right) => left.order - right.order
-  )
-}
-
-function isNewerPage(a: Page, b: Page): boolean {
-  const aTime = a.updated_at ? Date.parse(a.updated_at) : NaN
-  const bTime = b.updated_at ? Date.parse(b.updated_at) : NaN
-
-  if (Number.isNaN(aTime) && Number.isNaN(bTime)) return true
-  if (Number.isNaN(aTime)) return false
-  if (Number.isNaN(bTime)) return true
-
-  return aTime >= bTime
-}
-
-function mergeLegacyBookmarkPages(
-  existingPages: Page[],
-  syncedBookmarkPages: Page[]
-): Page[] {
-  const syncedPageMap = new Map(
-    syncedBookmarkPages.map((page) => [page.id, page])
-  )
-
-  const mergedExistingPages = existingPages.map((page) => {
-    const syncedPage = syncedPageMap.get(page.id)
-    const nonBookmarkWidgets = page.widgets.filter(
-      (widget) => widget.type !== 'bookmark'
-    )
-
-    if (!syncedPage) {
-      return {
-        ...page,
-        updated_at: new Date().toISOString(),
-        widgets: nonBookmarkWidgets,
-      }
-    }
-
-    return {
-      ...page,
-      name: syncedPage.name,
-      order: syncedPage.order,
-      created_at: syncedPage.created_at,
-      updated_at: new Date().toISOString(),
-      widgets: [...nonBookmarkWidgets, ...syncedPage.widgets],
-    }
-  })
-
-  const existingPageIds = new Set(existingPages.map((page) => page.id))
-  const newPages = syncedBookmarkPages.filter(
-    (page) => !existingPageIds.has(page.id)
-  )
-
-  return [...mergedExistingPages, ...newPages].sort(
-    (left, right) => left.order - right.order
-  )
+    .sort((a, b) => a.order - b.order || compareIds(a, b))
 }
 
 function scrubWidgetConfig(widget: Widget): Widget {
@@ -747,13 +517,6 @@ function scrubWidgetConfig(widget: Widget): Widget {
     const config = widget.config as unknown as Record<string, unknown>
     if ('apiKey' in config && config.apiKey) {
       return { ...widget, config: { ...widget.config, apiKey: '' } } as unknown as Widget
-    }
-  }
-
-  if (widget.type === 'ai-chat') {
-    const config = widget.config as unknown as Record<string, unknown>
-    if ('openaiApiKey' in config && config.openaiApiKey) {
-      return { ...widget, config: { ...widget.config, openaiApiKey: '' } } as Widget
     }
   }
 
@@ -770,61 +533,116 @@ export function preparePagesForSync(pages: Page[]): Page[] {
   }))
 }
 
-// Per-key last-write-wins merge for separate-store values. Each side's value
-// may be a legacy raw blob or a VersionedBlob; legacy values are wrapped with
-// a fallback timestamp before comparison. Newer updatedAt wins per key.
+// Per-key last-write-wins for the data of the widgets on the given pages.
+// Values without a timestamp come from older versions and count as oldest.
 function mergeSeparateStore(
+  pages: Page[],
   local: Record<string, unknown>,
   cloud: Record<string, unknown>
 ): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...local }
-  const fallback = new Date(0).toISOString()
+  const merged: Record<string, unknown> = {}
 
-  for (const key of Object.keys(cloud)) {
-    const localValue = merged[key]
-    const cloudValue = cloud[key]
-
-    const localBlob = localValue !== undefined
-      ? toVersionedBlob(localValue, fallback)
-      : undefined
-    const cloudBlob = toVersionedBlob(cloudValue, fallback)
-
-    if (!localBlob) {
-      merged[key] = cloudBlob
-      continue
-    }
-
+  for (const widget of pages.flatMap(({ widgets }) => widgets)) {
+    const key = getSeparateStoreKeys(widget).find((candidate) => candidate in local || candidate in cloud)
+    if (!key) continue
+    const localBlob = toVersionedBlob(local[key] ?? cloud[key], EPOCH)
+    const cloudBlob = toVersionedBlob(cloud[key] ?? local[key], EPOCH)
     merged[key] = mergeVersionedBlob(localBlob, cloudBlob)
   }
 
   return merged
 }
 
-export async function getStoredGoogleDriveConfig(): Promise<GoogleDriveConfig> {
-  // Sync is always on now — the manual toggle was removed from the UI.
-  // Storage key is retained for backward compat but the value is forced true.
-  return { autoSyncEnabled: true }
+// A device that never had its settings changed holds the defaults, stamped with
+// the install time. When devices meet for the first time, those must not beat
+// the settings the user chose elsewhere.
+const areUntouched = ({ created_at, updated_at }: Settings) => timeOf(updated_at) - timeOf(created_at) < 1000
+
+function mergeSettings({ settings: local, isFirstSync }: LocalData, cloud: Settings | undefined): Settings | undefined {
+  if (!local || !cloud) return local ?? cloud
+  if (isFirstSync && areUntouched(local) !== areUntouched(cloud)) return areUntouched(local) ? cloud : local
+  return isCloudNewer(cloud.updated_at, local.updated_at) ? cloud : local
 }
 
-export async function setGoogleDriveConfig(
-  config: GoogleDriveConfig
-): Promise<void> {
-  await setStorageValue({
-    [GOOGLE_DRIVE_CONFIG_KEY]: {
-      autoSyncEnabled: config.autoSyncEnabled,
-    },
+function mergeSyncData(local: LocalData, cloud: SyncData | null): SyncData {
+  const tombstones = mergeTombstoneStores(local.tombstones, cloud?.tombstones ?? {})
+  const pages = mergePages(local.pages, cloud?.pages ?? [], tombstones)
+  const settings = mergeSettings(local, cloud?.settings)
+
+  if (!settings || pages.length === 0) {
+    throw new Error('Settings are not available yet. Save your settings and try again.')
+  }
+
+  return {
+    pages,
+    settings,
+    separateStore: mergeSeparateStore(pages, local.separateStore, cloud?.separateStore ?? {}),
+    tombstones,
+  }
+}
+
+// Widgets carry their position, so their place in the array means nothing.
+const serializePages = (pages: Page[]) =>
+  stableStringify(pages.map((page) => ({ ...page, widgets: [...page.widgets].sort(compareIds) })))
+
+const serializeSyncData = ({ pages, ...rest }: SyncData) =>
+  serializePages(preparePagesForSync(pages)) + stableStringify(rest)
+
+function mergeIntoLocalData(
+  cloud: SyncData | null,
+  keepLocalSettings = true
+): Promise<{ merged: SyncData; didPagesChange: boolean }> {
+  return withStorageLock(async () => {
+    const local = await readLocalData(cloud?.pages)
+    const merged = mergeSyncData(keepLocalSettings ? local : { ...local, settings: undefined }, cloud)
+    const didPagesChange = serializePages(merged.pages) !== serializePages(local.pages)
+
+    // One write, so a failure can not leave half of the merge behind.
+    await chrome.storage.local.set({
+      ...merged.separateStore,
+      ...(didPagesChange && { pages: merged.pages }),
+      settings: merged.settings,
+      [TOMBSTONE_KEY]: merged.tombstones,
+    })
+
+    return { merged, didPagesChange }
   })
 }
 
+// The local data as of the last sync of this tab. Auto-sync has nothing to do
+// while it is unchanged, which also covers the change a sync itself writes.
+let lastSyncedData: string | null = null
+
+async function uploadIfChanged(merged: SyncData, cloud: SyncData | null, fileId?: string): Promise<void> {
+  const serialized = serializeSyncData(merged)
+
+  if (!cloud || serialized !== serializeSyncData(cloud)) {
+    const payload: GoogleDriveSyncPayload = {
+      version: GOOGLE_DRIVE_SYNC_VERSION,
+      syncedAt: new Date().toISOString(),
+      data: { ...merged, pages: preparePagesForSync(merged.pages) },
+    }
+    fileId = (await uploadGoogleDriveSyncFile(payload, fileId)).id
+  }
+
+  lastSyncedData = serialized
+  await updateGoogleDriveSyncState({
+    lastError: null,
+    lastSyncedAt: new Date().toISOString(),
+    syncFileId: fileId,
+  })
+}
+
+// Two tabs syncing at once would both create the file or overwrite each other.
+const withSyncLock = (task: () => Promise<void>) => navigator.locks.request('launchpad-drive-sync', task)
+
 export async function getGoogleDriveSyncState(): Promise<GoogleDriveSyncState> {
   try {
-    const result = await getStorageValue<{
-      [GOOGLE_DRIVE_SYNC_STATE_KEY]?: GoogleDriveSyncState
-    }>([GOOGLE_DRIVE_SYNC_STATE_KEY])
+    const result = await chrome.storage.local.get(GOOGLE_DRIVE_SYNC_STATE_KEY)
 
     return {
       ...DEFAULT_GOOGLE_DRIVE_SYNC_STATE,
-      ...(result[GOOGLE_DRIVE_SYNC_STATE_KEY] ?? {}),
+      ...(result[GOOGLE_DRIVE_SYNC_STATE_KEY] as Partial<GoogleDriveSyncState> | undefined),
     }
   } catch (error) {
     logger.error('Failed to load Google Drive sync state', error)
@@ -832,7 +650,7 @@ export async function getGoogleDriveSyncState(): Promise<GoogleDriveSyncState> {
   }
 }
 
-export async function updateGoogleDriveSyncState(
+async function updateGoogleDriveSyncState(
   updates: Partial<GoogleDriveSyncState>
 ): Promise<GoogleDriveSyncState> {
   const currentState = await getGoogleDriveSyncState()
@@ -841,12 +659,12 @@ export async function updateGoogleDriveSyncState(
     ...updates,
   }
 
-  await setStorageValue({ [GOOGLE_DRIVE_SYNC_STATE_KEY]: nextState })
+  await chrome.storage.local.set({ [GOOGLE_DRIVE_SYNC_STATE_KEY]: nextState })
   return nextState
 }
 
 export async function resetGoogleDriveSyncState(): Promise<void> {
-  await removeStorageValue(GOOGLE_DRIVE_SYNC_STATE_KEY)
+  await chrome.storage.local.remove(GOOGLE_DRIVE_SYNC_STATE_KEY)
 }
 
 export async function isGoogleDriveAuthorized(): Promise<boolean> {
@@ -877,7 +695,8 @@ export async function initiateGoogleDriveAuth(): Promise<string> {
 export async function forceGoogleDriveReauth(): Promise<void> {
   logger.info('[GoogleDrive] Forcing re-authentication due to scope or consent change.')
 
-  await disconnectGoogleDrive()
+  // Asking for consent again works without the old token being revoked.
+  await disconnectGoogleDrive().catch(clearGoogleAccess)
   await resetGoogleDriveSyncState()
 
   try {
@@ -890,313 +709,103 @@ export async function forceGoogleDriveReauth(): Promise<void> {
   }
 }
 
-export async function getValidGoogleDriveAccessToken(): Promise<string> {
-  return getAuthToken(false)
+async function reportSyncError(error: unknown, context: string): Promise<void> {
+  await updateGoogleDriveSyncState({ lastError: error instanceof Error ? error.message : context })
+  logger.error(context, error)
 }
 
-// Hash of the local data snapshot at the moment we last synced (upload or
-// pull). Auto-sync skips uploading when the current local hash matches this,
-// because there's nothing new to push. Any genuine local edit changes the hash.
-let lastSyncedContentHash: string | null = null
-
-function computeLocalDataHash(
-  pages: Page[],
-  settings: Settings,
-  separateStore: Record<string, unknown>,
-  tombstones: TombstoneStore
-): string {
-  // JSON.stringify on the data snapshot. Fields like syncedAt/timestamps live
-  // in the payload wrapper, not here, so this is stable for identical content.
-  return JSON.stringify({ pages, settings, separateStore, tombstones })
-}
-
-export async function syncLocalDataToGoogleDrive(): Promise<GoogleDriveSyncPayload | null> {
+/** Brings Drive and this device to the same merged state. Runs after a local change. */
+export async function syncLocalDataToGoogleDrive(): Promise<void> {
   try {
-    const data = await getLocalSyncData()
-    const localPages = data.pages ?? []
-    const localSettings = data.settings
-    const localSeparateStore = data.separateStore ?? {}
-    const localTombstones = data.tombstones ?? {}
+    // Without Drive connected there is nothing to sync and nothing to report.
+    if (!(await isGoogleDriveAuthorized()) && !(await getGrantedScopes())) return
 
-    // Short-circuit: if local content is unchanged since the last successful
-    // sync (upload OR pull), there's nothing to push. This is what breaks the
-    // auto-pull -> auto-upload feedback loop: a pull records its hash, and the
-    // subsequent storage-change-triggered upload sees the same hash and bails.
-    const currentHash = computeLocalDataHash(localPages, localSettings, localSeparateStore, localTombstones)
-    if (lastSyncedContentHash === currentHash) {
-      return null
-    }
+    await withSyncLock(async () => {
+      const local = mergeSyncData(await readLocalData(), null)
+      if (serializeSyncData(local) === lastSyncedData) return
 
-    // Pull-before-upload: reconcile with the current cloud state so this
-    // device's upload doesn't clobber changes another device made since our
-    // last pull. This is the critical fix for the edit-clobber data-loss path.
-    // The merge respects tombstones so deletions still propagate; it does NOT
-    // resurrect tombstoned items that the cloud still has.
-    const existingFile = await findGoogleDriveSyncFile()
-    let mergedPages = localPages
-    let mergedSeparateStore = localSeparateStore
-    let mergedTombstones = localTombstones
-    const mergedSettings = localSettings
-
-    if (existingFile) {
-      try {
-        const cloud = await downloadGoogleDriveSyncPayload(existingFile.id)
-        const cloudTombstones = cloud.data.tombstones ?? {}
-        mergedTombstones = mergeTombstoneStores(localTombstones, cloudTombstones)
-        if (Array.isArray(cloud.data.pages)) {
-          mergedPages = mergePages(localPages, cloud.data.pages, mergedTombstones)
-        }
-        if (cloud.data.separateStore) {
-          mergedSeparateStore = mergeSeparateStore(localSeparateStore, cloud.data.separateStore)
-        }
-      } catch (error) {
-        // Cloud read failed (network blip, corrupt file): fall back to
-        // uploading local state. Better a stale upload than none.
-        logger.warn('Could not read cloud state before sync; uploading local only', error)
-      }
-    }
-
-    const payload = buildSyncPayload({
-      pages: mergedPages,
-      settings: mergedSettings,
-      separateStore: mergedSeparateStore,
-      tombstones: mergedTombstones,
+      const { fileId, cloud } = await findCloudData()
+      const { merged } = await mergeIntoLocalData(cloud)
+      await uploadIfChanged(merged, cloud, fileId)
     })
-
-    const savedFile = await uploadGoogleDriveSyncFile(payload, existingFile?.id)
-
-    // Record the hash of what we just pushed so we don't re-upload it. Apply
-    // preparePagesForSync so the hash matches what the pull path would record
-    // (same transformation, no API keys in the hash).
-    lastSyncedContentHash = computeLocalDataHash(preparePagesForSync(mergedPages), mergedSettings, mergedSeparateStore, mergedTombstones)
-
-    // Persist the merged tombstones back to local storage so the next sync
-    // builds on the reconciled state.
-    await setTombstones(mergedTombstones)
-
-    await updateGoogleDriveSyncState({
-      lastError: null,
-      lastSyncedAt: payload.syncedAt,
-      lastRestoredAt: payload.syncedAt,
-      syncFileId: savedFile.id,
-    })
-
-    return payload
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : 'Failed to sync data to Google Drive.'
-    await updateGoogleDriveSyncState({ lastError: message })
-    logger.error('Google Drive sync failed', error)
+    await reportSyncError(error, 'Google Drive sync failed')
     throw error
   }
 }
 
-let isRestoringFromGoogleDrive = false
-
-export function getIsRestoringFromGoogleDrive(): boolean {
-  return isRestoringFromGoogleDrive
-}
-
-export async function restoreLocalDataFromGoogleDrive(): Promise<GoogleDriveSyncPayload> {
-  isRestoringFromGoogleDrive = true
+/** The same merge on request. The settings in Drive replace the local ones. */
+export async function restoreLocalDataFromGoogleDrive(): Promise<void> {
   try {
-    const syncFile = await findGoogleDriveSyncFile()
-
-    if (!syncFile) {
-      throw new Error('No Browser Launchpad backup was found in Google Drive yet.')
-    }
-
-    const payload = await downloadGoogleDriveSyncPayload(syncFile.id)
-    const current = await getStorageValue<{
-      pages?: Page[]
-    }>(['pages'])
-    const currentPages = Array.isArray(current.pages) ? current.pages : []
-    const localTombstones = await getTombstones()
-    const mergedTombstones = mergeTombstoneStores(localTombstones, payload.data.tombstones ?? {})
-
-    let mergedPages: Page[]
-
-    if (Array.isArray(payload.data.pages)) {
-      mergedPages = mergePages(currentPages, payload.data.pages, mergedTombstones)
-    } else if (Array.isArray(payload.data.bookmarkPages)) {
-      mergedPages = mergeLegacyBookmarkPages(
-        currentPages,
-        payload.data.bookmarkPages
-      )
-    } else {
-      mergedPages = currentPages
-    }
-
-    await setStorageValue({
-      pages: mergedPages,
-      settings: payload.data.settings,
-    })
-
-    await setTombstones(mergedTombstones)
-
-    if (payload.data.separateStore) {
-      const localSeparateStore = await readSeparateStore(currentPages)
-      const mergedSeparateStore = mergeSeparateStore(localSeparateStore, payload.data.separateStore)
-      const safeEntries = Object.entries(mergedSeparateStore).filter(
-        ([key]) => isSafeSeparateStoreKey(key)
-      )
-      if (safeEntries.length > 0) {
-        await setStorageValue(Object.fromEntries(safeEntries))
+    await withSyncLock(async () => {
+      const { fileId, cloud } = await findCloudData()
+      if (!cloud) {
+        throw new Error(
+          fileId
+            ? 'The backup in Google Drive is not valid for Browser Launchpad.'
+            : 'No Browser Launchpad backup was found in Google Drive yet.'
+        )
       }
-    }
 
-    lastSyncedContentHash = computeLocalDataHash(
-      mergedPages,
-      payload.data.settings,
-      payload.data.separateStore ?? {},
-      mergedTombstones
-    )
-
-    await updateGoogleDriveSyncState({
-      lastError: null,
-      lastRestoredAt: payload.syncedAt,
-      syncFileId: syncFile.id,
+      const { merged } = await mergeIntoLocalData(cloud, false)
+      await uploadIfChanged(merged, cloud, fileId)
     })
-
-    return payload
   } catch (error) {
-    const message =
-      error instanceof Error ? error.message : 'Failed to restore data from Google Drive.'
-    await updateGoogleDriveSyncState({ lastError: message })
-    logger.error('Google Drive restore failed', error)
+    await reportSyncError(error, 'Google Drive restore failed')
     throw error
-  } finally {
-    isRestoringFromGoogleDrive = false
   }
 }
 
+/**
+ * The same merge when a tab opens. It also uploads what an earlier sync could
+ * not (offline, tab closed too soon). Returns whether the local pages changed.
+ */
 export async function pullAndMergeFromGoogleDrive(): Promise<boolean> {
+  let didPagesChange = false
+
   try {
-    const authorized = await isGoogleDriveAuthorized()
-    if (!authorized) {
-      return false
-    }
+    if (!(await isGoogleDriveAuthorized())) return false
 
-    const syncFile = await findGoogleDriveSyncFile()
-    if (!syncFile) {
-      return false
-    }
-
-    const payload = await downloadGoogleDriveSyncPayload(syncFile.id)
-    const syncState = await getGoogleDriveSyncState()
-
-    if (
-      payload.syncedAt === syncState.lastSyncedAt &&
-      payload.syncedAt === syncState.lastRestoredAt
-    ) {
-      // No-op: cloud hasn't advanced. Still record the hash so the first
-      // post-reload auto-sync short-circuits instead of uploading redundantly.
-      const current = await getStorageValue<{ pages?: Page[] }>(['pages'])
-      const currentPages = Array.isArray(current.pages) ? current.pages : []
-      const localSeparateStore = await readSeparateStore(currentPages)
-      const localTombstones = await getTombstones()
-      lastSyncedContentHash = computeLocalDataHash(
-        preparePagesForSync(currentPages),
-        (await getStorageValue<{ settings?: Settings }>(['settings'])).settings as Settings,
-        localSeparateStore,
-        localTombstones
-      )
-      return false
-    }
-
-    isRestoringFromGoogleDrive = true
-    try {
-      const current = await getStorageValue<{ pages?: Page[] }>(['pages'])
-      const currentPages = Array.isArray(current.pages) ? current.pages : []
-      const localTombstones = await getTombstones()
-      const mergedTombstones = mergeTombstoneStores(localTombstones, payload.data.tombstones ?? {})
-
-      let mergedPages: Page[]
-      let didPagesChange = false
-
-      if (Array.isArray(payload.data.pages)) {
-        const before = JSON.stringify(currentPages)
-        mergedPages = mergePages(currentPages, payload.data.pages, mergedTombstones)
-        didPagesChange = JSON.stringify(mergedPages) !== before
-      } else if (Array.isArray(payload.data.bookmarkPages)) {
-        const before = JSON.stringify(currentPages)
-        mergedPages = mergeLegacyBookmarkPages(
-          currentPages,
-          payload.data.bookmarkPages
-        )
-        didPagesChange = JSON.stringify(mergedPages) !== before
-      } else {
-        mergedPages = currentPages
+    await withSyncLock(async () => {
+      const { fileId, cloud } = await findCloudData()
+      if (!cloud) {
+        lastSyncedData = null
+        return
       }
 
-      if (didPagesChange) {
-        await setStorageValue({
-          pages: mergedPages,
-          settings: payload.data.settings,
-        })
-      }
-
-      await setTombstones(mergedTombstones)
-
-      if (payload.data.separateStore) {
-        const localSeparateStore = await readSeparateStore(currentPages)
-        const mergedSeparateStore = mergeSeparateStore(localSeparateStore, payload.data.separateStore)
-        const safeEntries = Object.entries(mergedSeparateStore).filter(
-          ([key]) => isSafeSeparateStoreKey(key)
-        )
-        if (safeEntries.length > 0) {
-          await setStorageValue(Object.fromEntries(safeEntries))
-        }
-      }
-
-      // Record the hash of the freshly-pulled local state. Apply
-      // preparePagesForSync so the hash matches what the upload path would
-      // compute (same transformation, no API keys in the hash) - this fixes
-      // the hash divergence that caused redundant post-pull uploads.
-      const postPullPages = didPagesChange ? mergedPages : currentPages
-      lastSyncedContentHash = computeLocalDataHash(
-        preparePagesForSync(postPullPages),
-        payload.data.settings,
-        payload.data.separateStore ?? {},
-        mergedTombstones
-      )
-
-      await updateGoogleDriveSyncState({
-        lastError: null,
-        lastRestoredAt: payload.syncedAt,
-        syncFileId: syncFile.id,
-      })
-
-      return didPagesChange
-    } finally {
-      isRestoringFromGoogleDrive = false
-    }
+      const result = await mergeIntoLocalData(cloud)
+      didPagesChange = result.didPagesChange
+      await uploadIfChanged(result.merged, cloud, fileId)
+    })
   } catch (error) {
+    lastSyncedData = null
     logger.error('Google Drive auto-pull failed', error)
-    return false
   }
+
+  return didPagesChange
 }
 
+async function revokeToken(token: string): Promise<void> {
+  const response = await fetch(`https://oauth2.googleapis.com/revoke?token=${token}`, { method: 'POST' })
+  // 400 means the token was no longer valid, so there is nothing left to revoke.
+  if (!response.ok && response.status !== 400) throw new Error(`Google answered with status ${response.status}.`)
+}
+
+/** Ends Google access. Throws when Google could not be told, as access then goes on. */
 export async function disconnectGoogleDrive(): Promise<void> {
-  let token: string | null = null
-
   try {
-    token = await getAuthToken(false)
-  } catch {
-    token = null
-  }
-
-  if (token) {
-    try {
-      await fetch(`https://oauth2.googleapis.com/revoke?token=${token}`, {
-        method: 'POST',
-      })
-    } catch (error) {
+    await revokeToken(await getAuthToken(false))
+  } catch (error) {
+    if (await isGoogleDriveAuthorized()) {
       logger.warn('Failed to revoke Google Drive token', error)
+      throw new Error('Google could not be reached, so this device is still connected. Try again when you are online.')
     }
-
-    await invalidateAuthToken(token)
   }
+  await clearGoogleAccess()
+}
+
+async function clearGoogleAccess(): Promise<void> {
+  lastSyncedData = null
 
   try {
     await chrome.identity.clearAllCachedAuthTokens()

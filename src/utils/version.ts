@@ -4,18 +4,10 @@ import { logger } from './logger'
 const LAST_SEEN_VERSION_KEY = 'lastSeenVersion'
 const PREVIOUS_VERSION_KEY = 'previousVersion'
 
-export async function getLastSeenVersion(): Promise<string | null> {
+async function getLastSeenVersion(): Promise<string | null> {
   const result = await getFromStorage<string>(LAST_SEEN_VERSION_KEY)
   if (result.error) {
     logger.error('[Version] Failed to read last seen version:', result.error)
-  }
-  return result.data ?? null
-}
-
-export async function getPreviousVersion(): Promise<string | null> {
-  const result = await getFromStorage<string>(PREVIOUS_VERSION_KEY)
-  if (result.error) {
-    logger.error('[Version] Failed to read previous version:', result.error)
   }
   return result.data ?? null
 }

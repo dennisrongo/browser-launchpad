@@ -43,6 +43,6 @@
     "<all_urls>"
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' https://* http://* https://tasks.googleapis.com; img-src 'self' https://* http://* data:"
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' https://*:* http://*:*; img-src 'self' https://* http://* data:"
   }
 }

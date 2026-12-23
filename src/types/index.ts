@@ -14,7 +14,7 @@ export interface Page {
   layout_updated_at?: string
 }
 
-export type WidgetType = 'bookmark' | 'weather' | 'ai-chat' | 'clock' | 'todo' | 'pomodoro' | 'calendar' | 'notes' | 'x-timeline' | 'kanban' | 'google-tasks'
+export type WidgetType = 'bookmark' | 'weather' | 'clock' | 'todo' | 'pomodoro' | 'calendar' | 'notes' | 'x-timeline' | 'kanban' | 'google-tasks'
 
 export interface Widget {
   id: string
@@ -32,7 +32,6 @@ export interface Widget {
 export type WidgetConfig =
   | BookmarkWidgetConfig
   | WeatherWidgetConfig
-  | AIChatWidgetConfig
   | ClockWidgetConfig
   | TodoWidgetConfig
   | PomodoroWidgetConfig
@@ -68,13 +67,6 @@ export interface WeatherWidgetConfig {
   units: 'celsius' | 'fahrenheit'
   show?: Partial<Record<WeatherDetailKey, boolean>>
   forecastDays?: 0 | 3 | 5 | 7
-}
-
-export interface AIChatWidgetConfig {
-  messages: ChatMessage[]
-  provider?: 'openai'
-  openaiApiKey?: string
-  model?: string
 }
 
 export interface ClockWidgetConfig {
@@ -189,13 +181,6 @@ export interface CalendarEvent {
   calendarId?: string
 }
 
-export interface GoogleCalendar {
-  id: string
-  summary: string
-  primary?: boolean
-  backgroundColor?: string
-}
-
 export interface GoogleTask {
   id: string
   title: string
@@ -220,13 +205,6 @@ export interface Settings {
   grid_gap: number
   created_at: string
   updated_at: string
-}
-
-export interface ChatMessage {
-  id: string
-  role: 'user' | 'assistant' | 'system'
-  content: string
-  timestamp: string
 }
 
 export interface PomodoroSession {

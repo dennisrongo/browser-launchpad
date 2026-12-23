@@ -1,21 +1,25 @@
-import { logger } from '../utils/logger'
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { ListTodo, RefreshCw, Link2, Plus, Trash2, Pencil, Check, X } from 'lucide-react'
-import type { GoogleTasksWidgetConfig, GoogleTask, GoogleTaskList } from '../types'
-import {
-  initiateGoogleTasksAuth,
-  getTasksAccessToken,
-  fetchGoogleTaskLists,
-  fetchGoogleTasks,
-  createGoogleTask,
-  updateGoogleTask,
-  deleteGoogleTask,
-  disconnectGoogleTasks,
-  reconnectGoogleTasks,
-} from '../services/googleTasks'
-import { describeAuthError, onGoogleAuthRestored } from '../services/googleAuth'
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+import { format, isSameYear, isToday, parseISO } from 'date-fns'
+import { Check, List, Pencil, Trash2, X } from 'lucide-react'
+
+import type { GoogleTask, GoogleTaskList, GoogleTasksWidgetConfig } from '../types'
+import { Menu } from '../components/Menu'
 import { ServiceErrorState } from '../components/ServiceErrorState'
 import { UpdatedAgo } from '../components/UpdatedAgo'
+import { WidgetActions, WidgetSubtitle } from '../components/WidgetSlots'
+import { describeAuthError, onGoogleAuthRestored } from '../services/googleAuth'
+import { disconnectGoogle } from '../services/googleCalendar'
+import {
+  createGoogleTask,
+  deleteGoogleTask,
+  fetchGoogleTaskLists,
+  fetchGoogleTasks,
+  initiateGoogleTasksAuth,
+  reconnectGoogleTasks,
+  updateGoogleTask,
+} from '../services/googleTasks'
+import type { GoogleTaskChanges } from '../services/googleTasks'
 import {
   invalidateWidgetCacheType,
   patchWidgetCache,
@@ -23,492 +27,424 @@ import {
   widgetCacheKey,
   writeWidgetCache,
 } from '../services/widgetCache'
+import { logger } from '../utils/logger'
 
 interface GoogleTasksWidgetProps {
   widgetId: string
-  title: string
   config: GoogleTasksWidgetConfig
   onConfigChange?: (newConfig: GoogleTasksWidgetConfig) => void
 }
 
-export function GoogleTasksWidget({ widgetId, title, config, onConfigChange }: GoogleTasksWidgetProps) {
-  const selectedTaskListId = config.selectedTaskListId
+interface LoadedTasks {
+  key: string
+  tasks: GoogleTask[]
+  fetchedAt: number
+}
+
+interface Failure {
+  cause: unknown
+  saving: boolean
+}
+
+const REFRESH_INTERVAL_MS = 10 * 60 * 1000
+
+/** Google's id for the user's default list. */
+const DEFAULT_LIST_ID = '@default'
+
+function readCachedTasks(key: string): (LoadedTasks & { fresh: boolean }) | null {
+  const hit = readWidgetCache<GoogleTask[]>(key)
+  return hit && { key, tasks: hit.data, fetchedAt: hit.fetchedAt, fresh: hit.fresh }
+}
+
+/** Google stores a due date as midnight UTC of that day, so only the date part counts. */
+function formatDue(due: string): string {
+  const date = parseISO(due.slice(0, 10))
+  if (isToday(date)) return 'Today'
+  return format(date, isSameYear(date, new Date()) ? 'MMM d' : 'MMM d, yyyy')
+}
+
+export function GoogleTasksWidget({ widgetId, config, onConfigChange }: GoogleTasksWidgetProps) {
+  const { googleConnected } = config
+  const taskListId = config.selectedTaskListId ?? DEFAULT_LIST_ID
   const showCompleted = config.showCompleted ?? true
-  const cacheKey = widgetCacheKey('google-tasks', widgetId, selectedTaskListId, showCompleted)
+  const cacheKey = widgetCacheKey('google-tasks', widgetId, taskListId, showCompleted)
 
-  const [initialHit] = useState(() =>
-    config.googleConnected && selectedTaskListId ? readWidgetCache<GoogleTask[]>(cacheKey) : null
-  )
+  const [loaded, setLoaded] = useState<LoadedTasks | null>(() => readCachedTasks(cacheKey))
   const [taskLists, setTaskLists] = useState<GoogleTaskList[]>([])
-  const [tasks, setTasks] = useState<GoogleTask[]>(() => initialHit?.data ?? [])
-  const [fetchedAt, setFetchedAt] = useState<number | null>(initialHit?.fetchedAt ?? null)
-  const [initialLoading, setInitialLoading] = useState(!initialHit)
-  const [error, setError] = useState<string | null>(null)
-  const [connecting, setConnecting] = useState(false)
-  const [reconnecting, setReconnecting] = useState(false)
+  const [failure, setFailure] = useState<Failure | null>(null)
+  const [authorizing, setAuthorizing] = useState(false)
   const [newTaskTitle, setNewTaskTitle] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
-  const [editingTitle, setEditingTitle] = useState('')
-  const [actionInProgress, setActionInProgress] = useState<string | null>(null)
-  const fetchIdRef = useRef(0)
-  const skipFreshMountRef = useRef(!!initialHit?.fresh)
+  const [editing, setEditing] = useState<{ id: string; title: string } | null>(null)
+  const [isListMenuOpen, setIsListMenuOpen] = useState(false)
+  const listButtonRef = useRef<HTMLButtonElement>(null)
+  const requestRef = useRef(0)
+  // Per list the last of the changes sent to Google, which go one at a time.
+  const writesRef = useRef(new Map<string, Promise<void>>())
 
-  const applyTasks = (update: (prev: GoogleTask[]) => GoogleTask[]) => {
-    setTasks(update)
-    patchWidgetCache<GoogleTask[]>(cacheKey, update)
-  }
+  const current = loaded?.key === cacheKey ? loaded : null
 
-  const loadTasks = useCallback(async (silent = false) => {
-    if (!config.googleConnected || !selectedTaskListId) {
-      setTasks([])
-      setInitialLoading(false)
-      return
-    }
+  const loadTasks = useCallback(
+    async (silent = false) => {
+      const requestId = ++requestRef.current
+      if (!silent) setFailure(null)
+      try {
+        let tasks: GoogleTask[]
+        let writes: Promise<void> | undefined
+        // An answer from before a change would undo that change on screen, so load again.
+        do {
+          writes = writesRef.current.get(taskListId)
+          await writes
+          tasks = await fetchGoogleTasks(taskListId, showCompleted)
+        } while (writes !== writesRef.current.get(taskListId))
 
-    const thisFetchId = ++fetchIdRef.current
-    // Only clear the error on interactive loads - a background poll that
-    // fails shouldn't wipe an error the user is mid-interaction with.
-    if (!silent) {
-      setError(null)
-    }
+        if (requestId !== requestRef.current) return
+        setLoaded({ key: cacheKey, tasks, fetchedAt: writeWidgetCache('google-tasks', widgetId, cacheKey, tasks) })
+        setFailure((previous) => (previous?.saving ? previous : null))
+      } catch (err) {
+        if (requestId !== requestRef.current) return
+        logger.error('Error loading Google Tasks data:', err)
+        setFailure({ cause: err, saving: false })
+      }
+    },
+    [widgetId, cacheKey, taskListId, showCompleted]
+  )
 
+  const loadTaskLists = useCallback(async () => {
     try {
-      const accessToken = await getTasksAccessToken()
-      const fetchedTasks = await fetchGoogleTasks(accessToken, selectedTaskListId, showCompleted)
-
-      if (thisFetchId !== fetchIdRef.current) return
-      const writtenAt = writeWidgetCache('google-tasks', widgetId, cacheKey, fetchedTasks)
-      setTasks(fetchedTasks)
-      setFetchedAt(writtenAt)
+      setTaskLists(await fetchGoogleTaskLists())
     } catch (err) {
-      if (thisFetchId !== fetchIdRef.current) return
-      logger.error('Error loading Google Tasks data:', err)
-      setError(err instanceof Error ? err.message : 'Failed to load tasks')
-    } finally {
-      if (thisFetchId === fetchIdRef.current) {
-        setInitialLoading(false)
-      }
+      logger.error('Error loading Google Tasks lists:', err)
     }
-  }, [widgetId, cacheKey, config.googleConnected, selectedTaskListId, showCompleted])
-
-  useEffect(() => {
-    if (skipFreshMountRef.current) {
-      skipFreshMountRef.current = false
-      return
-    }
-    loadTasks()
-  }, [loadTasks])
-
-  // Background auto-refresh: polls silently on an interval while the tab is
-  // visible, and refetches once when the tab becomes visible again (so the
-  // list is current after the user returns from another tab/window).
-  useEffect(() => {
-    if (!config.googleConnected || !selectedTaskListId) return
-
-    const intervalMs = 10 * 60 * 1000
-
-    const handleVisibility = () => {
-      if (!document.hidden) {
-        loadTasks(true)
-      }
-    }
-
-    document.addEventListener('visibilitychange', handleVisibility)
-
-    const interval = setInterval(() => {
-      if (!document.hidden) {
-        loadTasks(true)
-      }
-    }, intervalMs)
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibility)
-      clearInterval(interval)
-    }
-  }, [config.googleConnected, selectedTaskListId, loadTasks])
-
-  const loadTaskLists = useCallback(async (): Promise<GoogleTaskList[]> => {
-    const accessToken = await getTasksAccessToken()
-    const fetchedLists = await fetchGoogleTaskLists(accessToken)
-    setTaskLists(fetchedLists)
-    return fetchedLists
   }, [])
 
-  useEffect(() => {
-    if (!config.googleConnected) return
-    loadTaskLists().catch((err) => {
-      logger.error('Error loading task lists:', err)
-    })
-  }, [config.googleConnected, loadTaskLists])
+  const reload = useCallback(() => {
+    loadTasks()
+    loadTaskLists()
+  }, [loadTasks, loadTaskLists])
 
   useEffect(() => {
-    if (!config.googleConnected) return
-    return onGoogleAuthRestored(() => {
-      loadTasks()
-      loadTaskLists().catch((err) => logger.error('Error loading task lists:', err))
-    })
-  }, [config.googleConnected, loadTasks, loadTaskLists])
+    if (!googleConnected) return
+    requestRef.current++
+    const cached = readCachedTasks(cacheKey)
+    if (cached) setLoaded(cached)
+    if (!cached?.fresh) loadTasks()
+  }, [googleConnected, cacheKey, loadTasks])
 
-  const handleReconnect = async () => {
-    setReconnecting(true)
-    try {
-      await reconnectGoogleTasks()
-      invalidateWidgetCacheType('google-tasks')
-    } catch (err) {
-      logger.error('Error reconnecting Google Tasks:', err)
-      setError(err instanceof Error ? err.message : 'Failed to reconnect Google Tasks')
-    } finally {
-      setReconnecting(false)
+  useEffect(() => {
+    if (googleConnected) loadTaskLists()
+  }, [googleConnected, loadTaskLists])
+
+  useEffect(() => {
+    if (!googleConnected) return
+    const refreshWhenVisible = () => {
+      if (!document.hidden) loadTasks(true)
     }
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    const interval = setInterval(refreshWhenVisible, REFRESH_INTERVAL_MS)
+    const stopListening = onGoogleAuthRestored(reload)
+    return () => {
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+      clearInterval(interval)
+      stopListening()
+    }
+  }, [googleConnected, loadTasks, reload])
+
+  // Works on the list the change was made in, also when another list is shown by now.
+  const applyTasks = (update: (tasks: GoogleTask[]) => GoogleTask[]) => {
+    patchWidgetCache(cacheKey, update)
+    setLoaded((previous) =>
+      previous?.key === cacheKey ? { ...previous, tasks: update(previous.tasks) } : previous
+    )
   }
 
-  const handleConnectGoogle = async () => {
-    setConnecting(true)
-    setError(null)
-
-    try {
-      const accessToken = await initiateGoogleTasksAuth()
-      invalidateWidgetCacheType('google-tasks')
-      const fetchedLists = await fetchGoogleTaskLists(accessToken)
-
-      const primary = fetchedLists[0]
-      onConfigChange?.({
-        ...config,
-        googleConnected: true,
-        selectedTaskListId: primary?.id,
+  const save = (request: () => Promise<void>, undo: () => void) => {
+    setFailure(null)
+    const previous = writesRef.current.get(taskListId) ?? Promise.resolve()
+    writesRef.current.set(
+      taskListId,
+      previous.then(request).catch((err: unknown) => {
+        logger.error('Error saving task:', err)
+        undo()
+        setFailure({ cause: err, saving: true })
       })
+    )
+  }
 
-      setTaskLists(fetchedLists)
+  const changeTask = (id: string, changes: GoogleTaskChanges, previous: GoogleTaskChanges) => {
+    const apply = (fields: GoogleTaskChanges) =>
+      applyTasks((tasks) => tasks.map((task) => (task.id === id ? { ...task, ...fields } : task)))
+    apply(changes)
+    save(
+      () => updateGoogleTask(taskListId, id, changes),
+      () => apply(previous)
+    )
+  }
+
+  const handleAdd = (event: React.FormEvent) => {
+    event.preventDefault()
+    const title = newTaskTitle.trim()
+    if (!title) return
+    setNewTaskTitle('')
+    save(
+      async () => {
+        const created = await createGoogleTask(taskListId, title)
+        applyTasks((tasks) => [...tasks, created])
+      },
+      () => setNewTaskTitle((typed) => typed || title)
+    )
+  }
+
+  const handleToggle = ({ id, status, completed }: GoogleTask) =>
+    changeTask(
+      id,
+      status === 'completed'
+        ? { status: 'needsAction', completed: null }
+        : { status: 'completed', completed: new Date().toISOString() },
+      { status, completed }
+    )
+
+  const handleDelete = (task: GoogleTask) => {
+    applyTasks((tasks) => tasks.filter(({ id }) => id !== task.id))
+    save(
+      () => deleteGoogleTask(taskListId, task.id),
+      () => applyTasks((tasks) => [...tasks, task])
+    )
+  }
+
+  const handleRename = (task: GoogleTask) => {
+    const title = editing?.title.trim()
+    if (title && title !== task.title) changeTask(task.id, { title }, { title: task.title })
+    setEditing(null)
+  }
+
+  const authorize = async (request: () => Promise<void>) => {
+    setAuthorizing(true)
+    setFailure(null)
+    try {
+      await request()
     } catch (err) {
       logger.error('Error connecting to Google Tasks:', err)
-      setError(err instanceof Error ? err.message : 'Failed to connect to Google Tasks')
+      setFailure({ cause: err, saving: false })
     } finally {
-      setConnecting(false)
+      setAuthorizing(false)
     }
   }
 
-  const handleDisconnect = async () => {
-    try {
-      await disconnectGoogleTasks()
+  const handleConnect = () =>
+    authorize(async () => {
+      await initiateGoogleTasksAuth()
       invalidateWidgetCacheType('google-tasks')
-      onConfigChange?.({
-        ...config,
-        googleConnected: false,
-        selectedTaskListId: undefined,
-      })
-      setTasks([])
-      setTaskLists([])
-      setFetchedAt(null)
-      setError(null)
-      setNewTaskTitle('')
-      setInitialLoading(true)
-    } catch (err) {
-      logger.error('Error disconnecting:', err)
-      setError('Failed to disconnect')
-    }
-  }
-
-  const handleRefresh = () => {
-    setInitialLoading(true)
-    loadTasks()
-  }
-
-  const handleAddTask = async () => {
-    const trimmed = newTaskTitle.trim()
-    if (!trimmed || !selectedTaskListId) return
-
-    setSubmitting(true)
-    setError(null)
-
-    try {
-      const accessToken = await getTasksAccessToken()
-      const created = await createGoogleTask(accessToken, selectedTaskListId, trimmed)
-      applyTasks((prev) => [...prev, created])
-      setNewTaskTitle('')
-    } catch (err) {
-      logger.error('Error creating task:', err)
-      setError(err instanceof Error ? err.message : 'Failed to create task')
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  const handleToggleComplete = async (task: GoogleTask) => {
-    if (!selectedTaskListId) return
-    const isCompleted = task.status === 'completed'
-    const nextStatus = isCompleted ? ('needsAction' as const) : ('completed' as const)
-    const now = new Date().toISOString()
-    const patch = isCompleted
-      ? { status: nextStatus, completed: null }
-      : { status: nextStatus, completed: now }
-
-    // Optimistic update
-    const previousTasks = tasks
-    applyTasks((prev) =>
-      prev.map((t) =>
-        t.id === task.id ? { ...t, status: nextStatus, completed: patch.completed } : t
-      )
-    )
-
-    setActionInProgress(task.id)
-    try {
-      const accessToken = await getTasksAccessToken()
-      await updateGoogleTask(accessToken, selectedTaskListId, task.id, patch)
-    } catch (err) {
-      logger.error('Error toggling task:', err)
-      applyTasks(() => previousTasks)
-      setError(err instanceof Error ? err.message : 'Failed to update task')
-    } finally {
-      setActionInProgress(null)
-    }
-  }
-
-  const handleDeleteTask = async (taskId: string) => {
-    if (!selectedTaskListId) return
-    const previousTasks = tasks
-    applyTasks((prev) => prev.filter((t) => t.id !== taskId))
-
-    setActionInProgress(taskId)
-    try {
-      const accessToken = await getTasksAccessToken()
-      await deleteGoogleTask(accessToken, selectedTaskListId, taskId)
-    } catch (err) {
-      logger.error('Error deleting task:', err)
-      applyTasks(() => previousTasks)
-      setError(err instanceof Error ? err.message : 'Failed to delete task')
-    } finally {
-      setActionInProgress(null)
-    }
-  }
-
-  const handleStartEdit = (task: GoogleTask) => {
-    setEditingTaskId(task.id)
-    setEditingTitle(task.title)
-  }
-
-  const handleCancelEdit = () => {
-    setEditingTaskId(null)
-    setEditingTitle('')
-  }
-
-  const handleSaveEdit = async (taskId: string) => {
-    const trimmed = editingTitle.trim()
-    if (!trimmed || !selectedTaskListId) {
-      handleCancelEdit()
-      return
-    }
-
-    const previousTasks = tasks
-    applyTasks((prev) =>
-      prev.map((t) => (t.id === taskId ? { ...t, title: trimmed } : t))
-    )
-    setEditingTaskId(null)
-    setEditingTitle('')
-
-    try {
-      const accessToken = await getTasksAccessToken()
-      await updateGoogleTask(accessToken, selectedTaskListId, taskId, { title: trimmed })
-    } catch (err) {
-      logger.error('Error updating task title:', err)
-      applyTasks(() => previousTasks)
-      setError(err instanceof Error ? err.message : 'Failed to update task')
-    }
-  }
-
-  const handleTaskListChange = (listId: string) => {
-    onConfigChange?.({ ...config, selectedTaskListId: listId })
-    setInitialLoading(true)
-  }
-
-  const sortedTasks = [...tasks]
-    .filter((t) => showCompleted || t.status !== 'completed')
-    .sort((a, b) => {
-      if (a.position && b.position) {
-        return a.position.localeCompare(b.position)
-      }
-      return 0
+      const lists = await fetchGoogleTaskLists()
+      onConfigChange?.({ ...config, googleConnected: true, selectedTaskListId: lists[0]?.id })
     })
 
-  if (!config.googleConnected) {
+  const handleReconnect = () =>
+    authorize(async () => {
+      await reconnectGoogleTasks()
+      invalidateWidgetCacheType('google-tasks')
+    })
+
+  const handleDisconnect = async () => {
+    await disconnectGoogle()
+    invalidateWidgetCacheType('google-tasks')
+    requestRef.current++
+    setLoaded(null)
+    setTaskLists([])
+    setFailure(null)
+    onConfigChange?.({ ...config, googleConnected: false, selectedTaskListId: undefined })
+  }
+
+  const issue = failure ? describeAuthError(failure.cause, 'Google Tasks') : null
+
+  if (!googleConnected) {
     return (
-      <div className="flex flex-col items-center justify-center h-full">
-        <div className="status-badge status-badge-muted mb-3">
-          <ListTodo className="w-5 h-5 text-secondary" strokeWidth={1.75} />
-        </div>
-        <h3 className="text-sm font-semibold mb-1">{title}</h3>
-        <p className="text-neutral text-xs mb-3 text-center px-4">
-          Connect to Google Tasks to manage your to-do list
-        </p>
-        <button
-          onClick={handleConnectGoogle}
-          disabled={connecting}
-          className="btn-primary text-xs flex items-center gap-1.5"
-        >
-          {connecting ? (
-            <>
-              <RefreshCw className="w-3 h-3 animate-spin" />
-              Connecting...
-            </>
-          ) : (
-            <>
-              <Link2 className="w-3 h-3" />
-              Connect Google Tasks
-            </>
-          )}
+      <div className="empty">
+        <p className="empty-title">Not connected</p>
+        <p className="empty-text">See and check off your Google Tasks here.</p>
+        <button type="button" className="btn btn-primary btn-sm" onClick={handleConnect} disabled={authorizing}>
+          {authorizing ? 'Connecting...' : 'Connect Google Tasks'}
         </button>
-        {error && (
-          <p className="status-inline rounded-input px-3 py-1.5 text-[11px] mt-3 text-center max-w-[260px]">{describeAuthError(error, 'Google Tasks').title}</p>
+        {issue && (
+          <p className="notice notice-error mt-2" role="alert">
+            {issue.title}
+          </p>
         )}
       </div>
     )
   }
 
-  const issue = error ? describeAuthError(error, 'Google Tasks') : null
+  const header = (
+    <>
+      <WidgetSubtitle>{taskLists.find((list) => list.id === taskListId)?.title}</WidgetSubtitle>
+      {taskLists.length > 1 && (
+        <WidgetActions>
+          <button
+            ref={listButtonRef}
+            type="button"
+            className="icon-btn"
+            title="Choose list"
+            aria-label="Choose list"
+            aria-haspopup="menu"
+            aria-expanded={isListMenuOpen}
+            onClick={() => setIsListMenuOpen((open) => !open)}
+          >
+            <List size={13} />
+          </button>
+        </WidgetActions>
+      )}
+      {isListMenuOpen && (
+        <Menu
+          anchorRef={listButtonRef}
+          label="Task lists"
+          items={taskLists.map((list) => ({
+            label: list.title,
+            icon: <Check size={14} className={list.id === taskListId ? '' : 'invisible'} />,
+            onSelect: () => onConfigChange?.({ ...config, selectedTaskListId: list.id }),
+          }))}
+          onClose={() => setIsListMenuOpen(false)}
+        />
+      )}
+    </>
+  )
 
-  if (issue && tasks.length === 0 && !initialLoading) {
+  if (!current) {
     return (
-      <ServiceErrorState
-        issue={issue}
-        busy={reconnecting}
-        onPrimary={issue.needsReconnect ? handleReconnect : handleRefresh}
-        onDisconnect={handleDisconnect}
-      />
+      <>
+        {header}
+        {issue ? (
+          <ServiceErrorState
+            issue={issue}
+            busy={authorizing}
+            onPrimary={issue.needsReconnect ? handleReconnect : reload}
+            onDisconnect={handleDisconnect}
+          />
+        ) : (
+          <div className="empty">
+            <p className="empty-text">Loading tasks...</p>
+          </div>
+        )}
+      </>
     )
   }
 
-  return (
-    <div className="flex flex-col h-full">
-      <div className="mb-2.5">
-        <select
-          value={selectedTaskListId ?? ''}
-          onChange={(e) => handleTaskListChange(e.target.value)}
-          className="w-full input-base text-xs rounded-input px-2.5 py-1.5"
-        >
-          {taskLists.length === 0 && <option value="">Default list</option>}
-          {taskLists.map((list) => (
-            <option key={list.id} value={list.id}>
-              {list.title}
-            </option>
-          ))}
-        </select>
-      </div>
+  const visibleTasks = current.tasks
+    .filter((task) => showCompleted || task.status !== 'completed')
+    .sort((a, b) => (a.position ?? '').localeCompare(b.position ?? ''))
 
-      <div className="flex gap-1.5 mb-3">
+  return (
+    <>
+      {header}
+
+      <form className="todo-add" onSubmit={handleAdd}>
         <input
           type="text"
+          className="todo-input min-w-0"
           value={newTaskTitle}
-          onChange={(e) => setNewTaskTitle(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !submitting) handleAddTask()
-          }}
-          placeholder="Add a task..."
-          disabled={submitting}
-          className="flex-1 input-base text-xs rounded-input px-2.5 py-1.5"
+          onChange={(event) => setNewTaskTitle(event.target.value)}
+          placeholder="Add a task"
+          aria-label="Add a task"
         />
-        <button
-          onClick={handleAddTask}
-          disabled={!newTaskTitle.trim() || submitting}
-          className="btn-primary text-xs flex items-center justify-center !px-2.5 !py-1.5 disabled:opacity-50 disabled:pointer-events-none"
-        >
-          {submitting ? (
-            <RefreshCw className="w-3 h-3 animate-spin" />
-          ) : (
-            <Plus className="w-3 h-3" />
-          )}
+        <button type="submit" className="todo-add-btn" disabled={!newTaskTitle.trim()}>
+          + Add
         </button>
-      </div>
+      </form>
 
-      {initialLoading ? (
-        <div className="flex-1 flex items-center justify-center">
-          <RefreshCw className="w-4 h-4 text-text-muted animate-spin" />
+      {issue && (
+        <div className="notice notice-error mb-2.5 items-center justify-between" role="alert">
+          <span title={issue.raw}>
+            {failure?.saving && !issue.needsReconnect ? 'Change not saved' : issue.title}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 font-semibold hover:underline disabled:opacity-50"
+            onClick={issue.needsReconnect ? handleReconnect : reload}
+            disabled={authorizing}
+          >
+            {issue.needsReconnect ? 'Reconnect' : 'Retry'}
+          </button>
         </div>
-      ) : sortedTasks.length === 0 ? (
-        <div className="flex-1 flex flex-col items-center justify-center text-center px-4">
-          <ListTodo className="w-6 h-6 text-text-muted mb-2 opacity-50" />
-          <p className="text-text-muted text-xs">No tasks yet</p>
+      )}
+
+      {visibleTasks.length === 0 ? (
+        <div className="empty">
+          <p className="empty-text">No tasks</p>
         </div>
       ) : (
-        <ul className="flex-1 overflow-y-auto scrollbar-thin space-y-0.5 pr-1">
-          {sortedTasks.map((task) => {
-            const isCompleted = task.status === 'completed'
-            const isEditing = editingTaskId === task.id
-            const isBusy = actionInProgress === task.id
-
+        <ul className="todo-list scrollbar-thin -mx-1 max-h-[360px] overflow-y-auto px-1">
+          {visibleTasks.map((task) => {
+            const isDone = task.status === 'completed'
+            const title = task.title || 'Untitled'
             return (
-              <li
-                key={task.id}
-                className="group flex items-start gap-2.5 px-2 py-1.5 rounded-lg hover-row"
-              >
-                {/* Wrapper matches one text line-height so the checkbox centers
-                    on the first line even when the title wraps to multiple lines. */}
-                <div className="flex h-5 shrink-0 items-center">
-                  <button
-                    onClick={() => handleToggleComplete(task)}
-                    disabled={isBusy}
-                    aria-label={isCompleted ? 'Mark as not done' : 'Mark as done'}
-                    className={`w-[18px] h-[18px] rounded-md border-[1.5px] flex items-center justify-center transition-all duration-150 ${
-                      isCompleted
-                        ? 'bg-primary border-primary shadow-sm'
-                        : 'border-text-muted hover:border-primary'
-                    }`}
-                    style={isCompleted ? { color: 'var(--color-on-primary)' } : undefined}
-                  >
-                    {isCompleted && <Check className="w-3 h-3" strokeWidth={3} />}
-                  </button>
-                </div>
+              <li key={task.id} className={`todo-item group ${isDone ? 'done' : ''}`}>
+                <button
+                  type="button"
+                  className="todo-check"
+                  onClick={() => handleToggle(task)}
+                  aria-label={isDone ? 'Mark as not done' : 'Mark as done'}
+                >
+                  {isDone && <Check size={9} strokeWidth={3} />}
+                </button>
 
-                {isEditing ? (
-                  <div className="flex-1 flex gap-1">
+                {editing?.id === task.id ? (
+                  <form
+                    className="-my-1 flex min-w-0 flex-1 items-center gap-0.5"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      handleRename(task)
+                    }}
+                  >
                     <input
-                      autoFocus
                       type="text"
-                      value={editingTitle}
-                      onChange={(e) => setEditingTitle(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleSaveEdit(task.id)
-                        if (e.key === 'Escape') handleCancelEdit()
+                      className="todo-input mr-1 !h-6 min-w-0 !px-1.5"
+                      value={editing.title}
+                      onChange={(event) => setEditing({ id: task.id, title: event.target.value })}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') setEditing(null)
                       }}
-                      className="flex-1 input-base text-xs rounded-input px-1.5 py-0.5"
+                      aria-label="Task title"
+                      autoFocus
                     />
-                    <button
-                      onClick={() => handleSaveEdit(task.id)}
-                      className="p-0.5 text-primary hover:text-primary/80"
-                    >
-                      <Check className="w-3.5 h-3.5" />
+                    <button type="submit" className="icon-btn" title="Save" aria-label="Save">
+                      <Check size={13} />
                     </button>
                     <button
-                      onClick={handleCancelEdit}
-                      className="p-0.5 text-text-muted hover:text-red-500"
+                      type="button"
+                      className="icon-btn"
+                      title="Cancel"
+                      aria-label="Cancel"
+                      onClick={() => setEditing(null)}
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X size={13} />
                     </button>
-                  </div>
+                  </form>
                 ) : (
                   <>
-                    <span
-                      className={`flex-1 min-w-0 text-[13px] leading-5 break-words transition-colors ${
-                        isCompleted ? 'line-through text-text-muted' : 'text-text'
-                      }`}
-                    >
-                      {task.title}
+                    <span className="todo-text" title={title}>
+                      {title}
                     </span>
-                    <div className="flex h-5 shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    {task.due && (
+                      <span className="todo-due group-focus-within:hidden group-hover:hidden">{formatDue(task.due)}</span>
+                    )}
+                    <span className="-my-1 hidden shrink-0 gap-0.5 group-focus-within:flex group-hover:flex">
                       <button
-                        onClick={() => handleStartEdit(task)}
-                        disabled={isBusy}
-                        className="p-0.5 text-text-muted hover:text-primary"
+                        type="button"
+                        className="icon-btn"
+                        title="Edit task"
+                        aria-label="Edit task"
+                        onClick={() => setEditing({ id: task.id, title: task.title })}
                       >
-                        <Pencil className="w-3 h-3" />
+                        <Pencil size={13} />
                       </button>
                       <button
-                        onClick={() => handleDeleteTask(task.id)}
-                        disabled={isBusy}
-                        className="p-0.5 text-text-muted hover:text-red-500"
+                        type="button"
+                        className="icon-btn danger"
+                        title="Delete task"
+                        aria-label="Delete task"
+                        onClick={() => handleDelete(task)}
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Trash2 size={13} />
                       </button>
-                    </div>
+                    </span>
                   </>
                 )}
               </li>
@@ -517,21 +453,7 @@ export function GoogleTasksWidget({ widgetId, title, config, onConfigChange }: G
         </ul>
       )}
 
-      {issue && tasks.length > 0 && (
-        <div className="mt-2 flex items-center justify-between gap-2 rounded-input px-2.5 py-1.5 text-[11px] status-inline">
-          <span className="truncate" title={issue.raw}>{issue.title}</span>
-          <button
-            type="button"
-            onClick={issue.needsReconnect ? handleReconnect : handleRefresh}
-            disabled={reconnecting}
-            className="shrink-0 font-semibold hover:underline disabled:opacity-60"
-          >
-            {issue.needsReconnect ? 'Reconnect' : 'Retry'}
-          </button>
-        </div>
-      )}
-
-      <UpdatedAgo fetchedAt={fetchedAt} className="block mt-1 text-right text-[10px] text-text-muted" />
-    </div>
+      <UpdatedAgo fetchedAt={current.fetchedAt} className="meta mt-2.5" />
+    </>
   )
 }

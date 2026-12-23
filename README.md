@@ -5,32 +5,29 @@ A modern Chrome Extension that replaces the new tab page with a customizable, wi
 ## Features
 
 ### Multi-Page Dashboard
-- Create up to 10 separate pages to organize your dashboard
-- Each page can have its own unique set of widgets
-- Navigate between pages using tabs in the header
-- Drag and drop pages to reorder them
+- Create up to 10 separate pages, each with its own widgets
+- Switch pages with the tabs in the header or the left and right arrow keys
+- Choose **Edit pages** to add, rename, reorder or delete pages
+- Search every bookmark on every page from the header (`Ctrl+K`)
 
 ### Widget System
 
-Add and customize widgets to build your perfect dashboard:
-
 | Widget | Description |
 |--------|-------------|
-| **Bookmarks** | Save and organize your favorite links with custom icons |
-| **Weather** | Display current weather conditions for any city worldwide |
-| **AI Chat** | Chat with AI assistants using OpenAI |
-| **Clock** | Show time for any timezone with multiple font styles (modern, classic, digital, elegant) |
-| **Todo List** | Manage tasks with tags, priorities (low/medium/high), due dates, and filtering options |
-| **Pomodoro** | Focus timer with customizable focus, short break, and long break durations |
-| **Calendar** | Month or week view with Google Calendar integration |
-| **Notes** | Simple markdown notes for quick reminders |
-| **X Timeline** | Display your X (Twitter) timeline with "For You" or "Following" feeds, auto-refresh and auto-scroll |
+| **Bookmarks** | Links you open every day, as a grid or a list. Drag them between widgets |
+| **To-do** | Tasks with tags, priorities, due dates, filters and sorting |
+| **Calendar** | Month or week view, with your Google Calendar events |
+| **Google Tasks** | Your Google task lists, editable from the dashboard |
+| **Clock** | Any time zone, as a digital dial, a clock face or plain text |
+| **Weather** | Current conditions, the next days and the chance of rain for the next 16 hours, for any city |
+| **Pomodoro** | Focus timer with short and long breaks and a session history. It keeps time while the tab is closed |
+| **Notes** | Markdown notes |
+| **Kanban** | Cards that move across your own columns |
+| **X Timeline** | Your "For You" or "Following" feed |
 
 #### Widget Interactions
-- **Drag and drop** widgets to reorder them within a page
-- **Move widgets** between pages using the move dialog
-- **Edit widget titles** inline by clicking the pencil icon
-- **Delete widgets** with confirmation dialog
+- **Drag** a widget by its header to move it within or between columns
+- **The menu on each widget** renames, configures, clones, moves it to another page or deletes it
 
 ### Themes
 
@@ -53,41 +50,31 @@ Choose from 11 beautiful themes:
 ### Layout Customization
 
 - **Grid columns**: Adjust from 1 to 6 columns
-- **Grid gap**: Customize spacing between widgets
+- **Space between widgets**: Adjust the gap in pixels
 - Fully responsive layout adapts to your screen size
 
 ### Data Management
 
 - **Import/Export**: Backup and restore all your data as JSON
-- **Google Drive Sync**: Automatically sync settings and bookmark widgets to your Google Drive
-- **Security**: API keys are excluded from exports by default (can be included manually)
+- **Google Drive Sync**: Keeps pages, widgets (including notes, tasks and Pomodoro history), theme and layout the same on every device. When two devices change the same widget at once, the newest change wins
 
 ## Screenshots
 
 ### Dashboard Overview
-The main dashboard with multiple widgets including AI Chat, Todo, Notes, Bookmarks, Clock, Weather, and Pomodoro timer. Navigate between pages using the tabs at the top.
-
 ![Dashboard Overview](public/screenshots/1.png)
 
 ### Theme & Layout Settings
-Customize your dashboard appearance with grid layout options (1-6 columns, adjustable spacing) and choose from multiple themes.
+Eleven themes, 1 to 6 columns and adjustable spacing. Changes are saved as you make them.
 
 ![Theme & Layout Settings](public/screenshots/2.png)
 
-### Data & Sync Settings
-Sync your settings and bookmarks to Google Drive for backup, or use the import/export functionality to manage your data locally.
+### Sync and Backup
+Sync through Google Drive, or export and import a file.
 
-![Data & Sync Settings](public/screenshots/3.png)
-
-### API Integrations
-Configure your OpenAI API key to enable the AI Chat widget. The Weather widget works out of the box with no key.
-
-![API Integrations](public/screenshots/4.png)
+![Sync and Backup Settings](public/screenshots/3.png)
 
 ### Widget Selection
-Add widgets to your dashboard from a variety of options: Bookmarks, Weather, AI Chat, Clock, To-Do List, Pomodoro, Calendar, and Notes.
-
-![Widget Selection](public/screenshots/5.png)
+![Widget Selection](public/screenshots/4.png)
 
 ## Tech Stack
 
@@ -184,6 +171,16 @@ test.use({ allowedErrors: [/status of 500/] })
 
 **Network stubs** (`e2e/stubs.ts`). `stubWeather`, `stubGoogleAuth` (a fake token plus an empty Drive sync), `stubGoogleTasks` and `stubGoogleCalendar` answer the widgets' calls and return the requests they received, so a test can assert on what was sent.
 
+**Themes.** `e2e/themes.spec.ts` measures the contrast of the text and check marks in every theme and fails under the WCAG AA minimum.
+
+**Pictures.** `e2e/screenshots.spec.ts` checks nothing; it photographs a demo dashboard so a visual change can be reviewed. It is skipped unless you name a folder:
+
+```bash
+SCREENSHOTS=./shots SCREENSHOT_THEMES=modern-light,dark-elegance SCREENSHOT_WIDTHS=1440,400 npx playwright test e2e/screenshots.spec.ts
+```
+
+**Another build.** Set `E2E_DIST` to a folder to test that build instead of `dist/`, for example to show that a new test fails on the old version.
+
 **Known quirk.** Occasionally Chromium does not close within 10 seconds. The fixture then kills that test's browser and adds a `teardown-hang` annotation to the test result; the cause is not yet known.
 
 ### Project Structure
@@ -191,7 +188,8 @@ test.use({ allowedErrors: [/status of 500/] })
 ```
 browser-launchpad/
 ├── src/
-│   ├── components/     # React components (Modal, Header, WidgetCard, etc.)
+│   ├── components/     # React components (Dialog, Header, WidgetCard, settings, etc.)
+│   ├── hooks/          # Dashboard state, drag and drop, storage values
 │   ├── widgets/        # Widget implementations (BookmarkWidget, WeatherWidget, etc.)
 │   ├── services/       # API and storage services (storage, googleDriveSync, googleCalendar)
 │   ├── types/          # TypeScript type definitions
@@ -211,33 +209,20 @@ browser-launchpad/
 
 ## Configuration
 
-### API Keys
-
-To use the AI Chat widget, you'll need to configure an API key (the Weather widget needs none):
-
-1. Open the extension
-2. Click the Settings button
-3. Navigate to the API Integrations tab
-4. Configure your API key:
-
-| Service | Website | Notes |
-|---------|---------|-------|
-| **OpenAI** | [platform.openai.com](https://platform.openai.com) | Supports GPT-4 and GPT-3.5 models |
-
 ### Google Drive Sync
 
 To enable Google Drive backup:
 
-1. Open Settings > Data & Sync
-2. Follow the setup instructions to configure your Google Cloud project
+1. In the Google Cloud console, create an OAuth client of the type "Chrome extension" for your extension ID
+2. Enable the Google Drive, Google Calendar and Google Tasks APIs for that project
 3. Replace the placeholder OAuth client ID in `public/manifest.json`
 4. Rebuild the extension: `npm run build`
 5. Reload the extension in Chrome
-6. Click "Connect Google Drive" to authenticate
+6. Open Settings > Sync and backup and click **Connect**
 
 Once connected, you can:
-- **Sync to Google Drive**: Upload your settings and bookmark widgets
-- **Restore from Google Drive**: Download and restore your backed-up data
+- Changes upload on their own, and a new tab picks up changes from your other devices. **Sync now** does both at once
+- **Restore** brings back the copy that is saved in your Drive
 
 ### CSP Configuration
 
@@ -250,9 +235,7 @@ When adding new API endpoints, update the `connect-src` directive in **both file
 
 ## Important Notes
 
-- **Do not remove and re-add the extension during development** - this clears Chrome Storage and you will lose your API keys and widget configurations. Instead, use the **reload button** on the extension card in `chrome://extensions`.
-- API keys are stored locally in your browser and are never sent to any server except the respective API providers.
-- By default, API keys are excluded from exports for security. You can optionally include them when exporting.
+- **Do not remove and re-add the extension during development** - this clears Chrome Storage and you will lose your pages and widgets. Instead, use the **reload button** on the extension card in `chrome://extensions`.
 
 ## Credits
 

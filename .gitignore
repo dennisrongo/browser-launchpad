@@ -15,4 +15,5 @@ node_modules/
 dist/
 
 test-results/
+shots/
 playwright-report/

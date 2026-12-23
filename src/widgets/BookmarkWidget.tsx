@@ -1,13 +1,19 @@
-import { logger } from '../utils/logger'
-import { useState, useCallback } from 'react'
-import { Pencil, Trash2, X, Link, AlertTriangle, GripVertical, RefreshCw } from 'lucide-react'
-import type { BookmarkWidgetConfig, Bookmark } from '../types'
+import { useEffect, useRef, useState } from 'react'
+
+import { EllipsisVertical, Pencil, Trash2 } from 'lucide-react'
+
+import type { Bookmark, BookmarkWidgetConfig } from '../types'
+
 import { BookmarkIcon } from '../components/BookmarkIcon'
+import { ConfirmDialog } from '../components/Dialog'
+import { Menu } from '../components/Menu'
+import { BookmarkDialog } from './bookmarks/BookmarkDialog'
+import type { BookmarkDraft } from './bookmarks/BookmarkDialog'
+import { fetchPageTitle, getSiteName, toHttpUrl } from './bookmarks/bookmarkUrl'
 
 const BOOKMARK_MIME = 'application/x-bookmark'
 
 interface BookmarkWidgetProps {
-  title: string
   widgetId: string
   config: BookmarkWidgetConfig
   onConfigChange?: (newConfig: BookmarkWidgetConfig) => void
@@ -16,446 +22,226 @@ interface BookmarkWidgetProps {
   onAddFormClose?: () => void
 }
 
-export function BookmarkWidget({ title: _title, widgetId, config, onConfigChange, onBookmarkTransfer, showAddForm: externalShowAddForm, onAddFormClose }: BookmarkWidgetProps) {
-  const [internalShowAddForm, setInternalShowAddForm] = useState(false)
-  const showAddForm = externalShowAddForm ?? internalShowAddForm
-  
-  const handleCloseAddForm = useCallback(() => {
-    if (externalShowAddForm !== undefined && onAddFormClose) {
-      onAddFormClose()
+interface DragPayload {
+  sourceWidgetId: string
+  bookmark: Bookmark
+}
+
+interface BookmarkTileProps {
+  bookmark: Bookmark
+  widgetId: string
+  dropEdge: 'before' | 'after' | null
+  onEdit: () => void
+  onDelete: () => void
+}
+
+function BookmarkTile({ bookmark, widgetId, dropEdge, onEdit, onDelete }: BookmarkTileProps) {
+  const [isMenuOpen, setIsMenuOpen] = useState(false)
+  const [isDragging, setIsDragging] = useState(false)
+  const menuButtonRef = useRef<HTMLButtonElement>(null)
+  const { url, title, icon } = bookmark
+  const href = toHttpUrl(url)
+
+  return (
+    <div
+      data-bookmark-id={bookmark.id}
+      draggable
+      className={`group relative min-w-0 ${isDragging ? 'opacity-50' : ''}`}
+      onDragStart={(event) => {
+        const payload: DragPayload = { sourceWidgetId: widgetId, bookmark }
+        event.dataTransfer.effectAllowed = 'move'
+        event.dataTransfer.setData(BOOKMARK_MIME, JSON.stringify(payload))
+        setIsDragging(true)
+      }}
+      onDragEnd={() => setIsDragging(false)}
+    >
+      {dropEdge && (
+        <span
+          className={`pointer-events-none absolute inset-y-0 w-0.5 rounded-tile bg-accent ${
+            dropEdge === 'before' ? '-left-1.5' : '-right-1.5'
+          }`}
+          aria-hidden="true"
+        />
+      )}
+      <a
+        className="bm-tile h-full"
+        href={href ?? undefined}
+        target="_blank"
+        rel="noopener noreferrer"
+        draggable={false}
+        title={href ? `${title}\n${url}` : `${title}\nThis address cannot be opened: ${url}`}
+      >
+        <BookmarkIcon url={url} title={title} icon={icon} />
+        <span className="bm-label w-full truncate text-center">{title}</span>
+      </a>
+      <button
+        ref={menuButtonRef}
+        type="button"
+        className="icon-btn absolute right-0.5 top-0.5 !h-5 !w-5 opacity-0 focus-visible:opacity-100 group-hover:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
+        title="Edit or delete"
+        aria-label={`${title} options`}
+        aria-haspopup="menu"
+        aria-expanded={isMenuOpen}
+        onClick={() => setIsMenuOpen((open) => !open)}
+      >
+        <EllipsisVertical size={12} />
+      </button>
+      {isMenuOpen && (
+        <Menu
+          anchorRef={menuButtonRef}
+          label={`${title} options`}
+          onClose={() => setIsMenuOpen(false)}
+          items={[
+            { label: 'Edit', icon: <Pencil size={14} />, onSelect: onEdit },
+            { label: 'Delete', icon: <Trash2 size={14} />, danger: true, separatorBefore: true, onSelect: onDelete },
+          ]}
+        />
+      )}
+    </div>
+  )
+}
+
+const isBookmarkDrag = (event: React.DragEvent) => event.dataTransfer.types.includes(BOOKMARK_MIME)
+
+// The first tile in reading order that the pointer is in front of.
+function getDropIndex({ currentTarget, clientX, clientY }: React.DragEvent): number {
+  const tiles = Array.from(currentTarget.querySelectorAll('[data-bookmark-id]'))
+  const index = tiles.findIndex((tile) => {
+    const { top, bottom, left, width } = tile.getBoundingClientRect()
+    return clientY < top || (clientY <= bottom && clientX < left + width / 2)
+  })
+  return index === -1 ? tiles.length : index
+}
+
+export function BookmarkWidget({
+  widgetId,
+  config,
+  onConfigChange,
+  onBookmarkTransfer,
+  showAddForm = false,
+  onAddFormClose,
+}: BookmarkWidgetProps) {
+  const [isAdding, setIsAdding] = useState(false)
+  const [editing, setEditing] = useState<Bookmark | null>(null)
+  const [deleting, setDeleting] = useState<Bookmark | null>(null)
+  const [dropIndex, setDropIndex] = useState<number | null>(null)
+  const bookmarks = config.bookmarks ?? []
+  const latestRef = useRef<Bookmark[] | null>(null)
+
+  useEffect(() => {
+    latestRef.current = config.bookmarks ?? []
+    return () => {
+      latestRef.current = null
     }
-    setInternalShowAddForm(false)
-  }, [externalShowAddForm, onAddFormClose])
-  
-  const [newUrl, setNewUrl] = useState('')
-  const [newTitle, setNewTitle] = useState('')
-  const [isFetching, setIsFetching] = useState(false)
-  const [showEditDialog, setShowEditDialog] = useState(false)
-  const [editingBookmark, setEditingBookmark] = useState<{ id: string; url: string; title: string } | null>(null)
-  const [editUrl, setEditUrl] = useState('')
-  const [editTitle, setEditTitle] = useState('')
-  const [editIsFetching, setEditIsFetching] = useState(false)
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [bookmarkToDelete, setBookmarkToDelete] = useState<string | null>(null)
-  const [draggedBookmarkId, setDraggedBookmarkId] = useState<string | null>(null)
-  const [dragOverBookmarkId, setDragOverBookmarkId] = useState<string | null>(null)
-  const [crossWidgetDropIndex, setCrossWidgetDropIndex] = useState<number | null>(null)
+  }, [config.bookmarks])
 
-  const bookmarks = config.bookmarks || []
+  const save = (next: Bookmark[]) => onConfigChange?.({ bookmarks: next })
 
-  const fetchPageTitle = useCallback(async (url: string): Promise<string | null> => {
-    if (!url || !url.match(/^https?:\/\//i)) {
-      return null
-    }
-    try {
-      setIsFetching(true)
-      logger.info('[BookmarkWidget] Fetching title for:', url)
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        const response = await chrome.runtime.sendMessage({ type: 'FETCH_PAGE_TITLE', url })
-        logger.info('[BookmarkWidget] Response:', response)
-        return response?.success ? response.title : null
-      }
-      logger.info('[BookmarkWidget] Chrome runtime not available')
-      return null
-    } catch (error) {
-      logger.error('[BookmarkWidget] Error:', error)
-      return null
-    } finally {
-      setIsFetching(false)
-    }
-  }, [])
-
-  const fetchTitleForEdit = useCallback(async (url: string): Promise<string | null> => {
-    if (!url || !url.match(/^https?:\/\//i)) {
-      return null
-    }
-    try {
-      setEditIsFetching(true)
-      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-        const response = await chrome.runtime.sendMessage({ type: 'FETCH_PAGE_TITLE', url })
-        return response?.success ? response.title : null
-      }
-      return null
-    } catch {
-      return null
-    } finally {
-      setEditIsFetching(false)
-    }
-  }, [])
-
-  const handleUrlBlur = async () => {
-    if (newUrl && !newTitle) {
-      const fetchedTitle = await fetchPageTitle(newUrl)
-      if (fetchedTitle) setNewTitle(fetchedTitle)
-    }
+  // Without a title the site name is shown until the page's own title is known.
+  const fillInTitle = async (id: string, url: string, placeholder: string) => {
+    const title = await fetchPageTitle(url)
+    const isUntouched = (bookmark: Bookmark) =>
+      bookmark.id === id && bookmark.url === url && bookmark.title === placeholder
+    if (!title || !latestRef.current?.some(isUntouched)) return
+    save(latestRef.current.map((bookmark) => (isUntouched(bookmark) ? { ...bookmark, title } : bookmark)))
   }
 
-  const isValidUrl = (url: string): boolean => {
-    if (!url.trim()) return false
-    try {
-      const urlObj = new URL(url)
-      return urlObj.protocol === 'http:' || urlObj.protocol === 'https:'
-    } catch {
-      return false
-    }
+  const closeAddForm = () => {
+    setIsAdding(false)
+    onAddFormClose?.()
   }
 
-  const handleAddBookmark = () => {
-    if (!newUrl.trim() || !isValidUrl(newUrl)) return
-    const newBookmark = {
-      id: 'bookmark-' + Date.now(),
-      url: newUrl.trim(),
-      title: newTitle.trim() || newUrl,
-      icon: undefined,
-    }
-    onConfigChange?.({ bookmarks: [...bookmarks, newBookmark] })
-    setNewUrl('')
-    setNewTitle('')
-    handleCloseAddForm()
+  const handleSubmit = ({ url, title }: BookmarkDraft) => {
+    const id = editing?.id ?? 'bookmark-' + Date.now()
+    const changes = { url, title: title || getSiteName(url) }
+    save(
+      editing
+        ? bookmarks.map((bookmark) => (bookmark.id === id ? { ...bookmark, ...changes } : bookmark))
+        : [...bookmarks, { id, ...changes }]
+    )
+    if (!title) void fillInTitle(id, url, changes.title)
+    if (editing) setEditing(null)
+    else closeAddForm()
   }
 
-  const handleDeleteBookmark = (id: string) => {
-    setBookmarkToDelete(id)
-    setShowDeleteConfirm(true)
-  }
+  const handleDrop = (event: React.DragEvent) => {
+    if (!isBookmarkDrag(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    setDropIndex(null)
 
-  const handleConfirmDelete = () => {
-    if (!bookmarkToDelete) return
-    onConfigChange?.({ bookmarks: bookmarks.filter(b => b.id !== bookmarkToDelete) })
-    setShowDeleteConfirm(false)
-    setBookmarkToDelete(null)
-  }
-
-  const handleStartEdit = (bookmark: { id: string; url: string; title: string }) => {
-    setEditingBookmark(bookmark)
-    setEditUrl(bookmark.url)
-    setEditTitle(bookmark.title)
-    setShowEditDialog(true)
-  }
-
-  const handleFetchEditTitle = async () => {
-    if (!editUrl) return
-    const fetchedTitle = await fetchTitleForEdit(editUrl)
-    if (fetchedTitle) setEditTitle(fetchedTitle)
-  }
-
-  const handleSaveEdit = () => {
-    if (!editingBookmark || !isValidUrl(editUrl)) return
-    onConfigChange?.({
-      bookmarks: bookmarks.map(b =>
-        b.id === editingBookmark.id ? { ...b, url: editUrl.trim(), title: editTitle.trim() || editUrl.trim() } : b
-      ),
-    })
-    setShowEditDialog(false)
-    setEditingBookmark(null)
-    setEditUrl('')
-    setEditTitle('')
-  }
-
-  const handleCloseEditDialog = () => {
-    setShowEditDialog(false)
-    setEditingBookmark(null)
-    setEditUrl('')
-    setEditTitle('')
-  }
-
-  const handleDragStart = (e: React.DragEvent, bookmark: Bookmark) => {
-    e.stopPropagation()
-    setDraggedBookmarkId(bookmark.id)
-    e.dataTransfer.effectAllowed = 'move'
-    e.dataTransfer.setData(BOOKMARK_MIME, JSON.stringify({ sourceWidgetId: widgetId, bookmark }))
-  }
-
-  const isCrossWidgetDrag = (e: React.DragEvent): boolean => {
-    if (draggedBookmarkId) return false
-    return e.dataTransfer.types.includes(BOOKMARK_MIME)
-  }
-
-  const handleDragOver = (e: React.DragEvent, index: number) => {
-    e.preventDefault()
-    e.stopPropagation()
-    if (isCrossWidgetDrag(e)) {
-      e.dataTransfer.dropEffect = 'move'
-      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-      const midY = rect.top + rect.height / 2
-      const dropIndex = e.clientY < midY ? index : index + 1
-      setCrossWidgetDropIndex(dropIndex)
-      setDragOverBookmarkId(null)
-    } else if (draggedBookmarkId) {
-      const targetId = bookmarks[index]?.id
-      if (targetId && draggedBookmarkId !== targetId) setDragOverBookmarkId(targetId)
-    }
-  }
-
-  const handleDrop = (e: React.DragEvent, targetIndex: number) => {
-    e.preventDefault()
-    e.stopPropagation()
-
-    const raw = e.dataTransfer.getData(BOOKMARK_MIME)
-    if (raw) {
-      try {
-        const { sourceWidgetId, bookmark } = JSON.parse(raw) as { sourceWidgetId: string; bookmark: Bookmark }
-        if (sourceWidgetId !== widgetId) {
-          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-          const midY = rect.top + rect.height / 2
-          const dropIndex = e.clientY < midY ? targetIndex : targetIndex + 1
-          onBookmarkTransfer?.(sourceWidgetId, bookmark, dropIndex)
-          setCrossWidgetDropIndex(null)
-          return
-        }
-      } catch { /* fall through to same-widget reorder */ }
-    }
-
-    const targetId = bookmarks[targetIndex]?.id
-    if (!draggedBookmarkId || !targetId || draggedBookmarkId === targetId) {
-      setDraggedBookmarkId(null)
-      setDragOverBookmarkId(null)
-      setCrossWidgetDropIndex(null)
+    const { sourceWidgetId, bookmark } = JSON.parse(event.dataTransfer.getData(BOOKMARK_MIME)) as DragPayload
+    const index = getDropIndex(event)
+    if (sourceWidgetId !== widgetId) {
+      onBookmarkTransfer?.(sourceWidgetId, bookmark, index)
       return
     }
-    const oldIndex = bookmarks.findIndex(b => b.id === draggedBookmarkId)
-    const newIndex = targetIndex
-    if (oldIndex === -1 || newIndex === -1) return
-    const reordered = [...bookmarks]
-    const [removed] = reordered.splice(oldIndex, 1)
-    reordered.splice(newIndex, 0, removed)
-    onConfigChange?.({ bookmarks: reordered })
-    setDraggedBookmarkId(null)
-    setDragOverBookmarkId(null)
-    setCrossWidgetDropIndex(null)
+    const from = bookmarks.findIndex(({ id }) => id === bookmark.id)
+    if (from === -1 || index === from || index === from + 1) return
+    const next = [...bookmarks]
+    const [moved] = next.splice(from, 1)
+    next.splice(index > from ? index - 1 : index, 0, moved)
+    save(next)
   }
 
-  const handleListDragOver = (e: React.DragEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    if (isCrossWidgetDrag(e)) {
-      e.dataTransfer.dropEffect = 'move'
-      setCrossWidgetDropIndex(bookmarks.length)
-    }
-  }
-
-  const handleListDrop = (e: React.DragEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    const raw = e.dataTransfer.getData(BOOKMARK_MIME)
-    if (!raw) return
-    try {
-      const { sourceWidgetId, bookmark } = JSON.parse(raw) as { sourceWidgetId: string; bookmark: Bookmark }
-      if (sourceWidgetId !== widgetId) {
-        onBookmarkTransfer?.(sourceWidgetId, bookmark, bookmarks.length)
-      }
-    } catch { /* ignore */ }
-    setCrossWidgetDropIndex(null)
-    setDraggedBookmarkId(null)
-    setDragOverBookmarkId(null)
+  const getDropEdge = (index: number) => {
+    if (dropIndex === index) return 'before'
+    return dropIndex === bookmarks.length && index === bookmarks.length - 1 ? 'after' : null
   }
 
   return (
-    <div className="flex flex-col h-full">
-      <div
-        className="flex-1 overflow-y-auto scrollbar-thin"
-        onDragOver={handleListDragOver}
-        onDrop={handleListDrop}
-        onDragLeave={(e) => {
-          const container = e.currentTarget as HTMLElement
-          const related = e.relatedTarget as Node | null
-          if (!related || !container.contains(related)) {
-            setCrossWidgetDropIndex(null)
-          }
-        }}
-      >
-        {bookmarks.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-full text-center">
-            <div className={`w-10 h-10 rounded-lg bg-surface flex items-center justify-center mb-2 ${crossWidgetDropIndex !== null ? 'ring-2 ring-primary' : ''}`}>
-              <Link className="w-5 h-5 text-text-muted" />
-            </div>
-            <p className="text-text-muted text-xs">{crossWidgetDropIndex !== null ? 'Drop here' : 'No bookmarks'}</p>
-          </div>
-        ) : (
-          <>
-            {bookmarks.map((bookmark, index) => (
-              <div key={bookmark.id}>
-                {crossWidgetDropIndex === index && (
-                  <div className="h-0.5 bg-primary rounded-full mx-2 my-1" />
-                )}
-                <div
-                  draggable
-                  onDragStart={(e) => handleDragStart(e, bookmark)}
-                  onDragOver={(e) => handleDragOver(e, index)}
-                  onDragLeave={() => { setDragOverBookmarkId(null) }}
-                  onDrop={(e) => handleDrop(e, index)}
-                  onDragEnd={() => { setDraggedBookmarkId(null); setDragOverBookmarkId(null); setCrossWidgetDropIndex(null) }}
-                  className={`group flex items-center gap-2 px-2 py-1.5 rounded-lg transition-all duration-100 ${
-                    draggedBookmarkId === bookmark.id ? 'opacity-50 scale-95' :
-                    dragOverBookmarkId === bookmark.id ? 'border border-primary bg-primary/5' :
-                    'hover:bg-surface'
-                  }`}
-                >
-                  <span className="cursor-grab text-text-muted opacity-0 group-hover:opacity-100 transition-opacity">
-                    <GripVertical className="w-3 h-3" />
-                  </span>
-                  <BookmarkIcon url={bookmark.url} icon={bookmark.icon} />
-                  <a
-                    href={bookmark.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    draggable={false}
-                    className="flex-1 text-sm font-medium text-text hover:text-secondary transition-colors truncate"
-                    title={bookmark.url}
-                  >
-                    {bookmark.title}
-                  </a>
-                  <div className="flex gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity duration-100">
-                    <button onClick={() => handleStartEdit(bookmark)} className="p-1.5 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-100" title="Edit">
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button onClick={() => handleDeleteBookmark(bookmark.id)} className="p-1.5 text-text-muted hover:text-red-500 hover:bg-red-500/10 rounded-button transition-all duration-100" title="Delete">
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-                {index < bookmarks.length - 1 && <div className="bookmark-divider" aria-hidden="true" />}
-              </div>
-            ))}
-            {crossWidgetDropIndex === bookmarks.length && (
-              <div className="h-0.5 bg-primary rounded-full mx-2 my-1" />
-            )}
-          </>
-        )}
-      </div>
-
-      {showAddForm ? (
-        <div className="pt-2 border-t border-border-subtle/60 space-y-2">
-          <div>
-            <label className="block text-xs text-text-muted mb-1">URL</label>
-            <input
-              type="url"
-              value={newUrl}
-              onChange={(e) => setNewUrl(e.target.value)}
-              onBlur={handleUrlBlur}
-              placeholder="https://example.com"
-              className="w-full px-2.5 py-1.5 text-sm bg-background border border-border rounded-input focus:outline-none focus:ring-2 focus:ring-secondary/20 focus:border-secondary transition-all duration-100"
-              disabled={isFetching}
-              autoFocus
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-text-muted mb-1">Title</label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Title"
-                className="flex-1 px-2.5 py-1.5 text-sm bg-background border border-border rounded-input focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all duration-100"
-              />
-              <button 
-                onClick={async () => {
-                  if (newUrl) {
-                    const title = await fetchPageTitle(newUrl)
-                    if (title) setNewTitle(title)
-                  }
-                }}
-                disabled={!newUrl || isFetching || !isValidUrl(newUrl)}
-                className="px-2.5 py-1.5 text-sm btn-ghost border border-border rounded-input hover:bg-surface disabled:opacity-50 transition-all"
-                title="Fetch title from URL"
-              >
-                <RefreshCw className={`w-4 h-4 ${isFetching ? 'animate-spin' : ''}`} />
-              </button>
-            </div>
-            {isFetching && <p className="text-xs text-text-muted mt-1">Fetching title...</p>}
-          </div>
-          <div className="flex gap-2">
-            <button onClick={handleAddBookmark} disabled={!newUrl.trim() || isFetching} className="flex-1 btn-primary text-sm disabled:opacity-50">
-              Add
-            </button>
-            <button onClick={() => { handleCloseAddForm(); setNewUrl(''); setNewTitle(''); }} className="btn-ghost text-sm">
-              Cancel
-            </button>
-          </div>
+    <div
+      className="flex flex-1 flex-col"
+      onDragOver={(event) => {
+        if (!isBookmarkDrag(event)) return
+        event.preventDefault()
+        event.stopPropagation()
+        event.dataTransfer.dropEffect = 'move'
+        setDropIndex(getDropIndex(event))
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropIndex(null)
+      }}
+      onDrop={handleDrop}
+    >
+      {bookmarks.length === 0 ? (
+        <div className={`empty rounded-inner ${dropIndex === null ? '' : 'bg-accent-bg'}`}>
+          <p className="empty-title">{dropIndex === null ? 'No bookmarks yet' : 'Drop here'}</p>
+          <p className="empty-text">Add a link, or drag one here from another widget.</p>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setIsAdding(true)}>
+            Add bookmark
+          </button>
         </div>
-      ) : null}
-
-      {showEditDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-          <div className="glass-modal rounded-lg p-5 max-w-sm mx-4 w-full animate-modal-in">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="font-semibold text-lg">Edit Bookmark</h3>
-              <button onClick={handleCloseEditDialog} className="p-1 text-text-muted hover:text-text hover:bg-surface rounded transition-all">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs text-text-muted mb-1">URL</label>
-                <input
-                  type="url"
-                  value={editUrl}
-                  onChange={(e) => setEditUrl(e.target.value)}
-                  placeholder="https://example.com"
-                  className="w-full px-3 py-2 text-sm bg-background border border-border rounded-input focus:outline-none focus:ring-2 focus:ring-secondary/20 focus:border-secondary transition-all duration-100"
-                  disabled={editIsFetching}
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-text-muted mb-1">Title</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={editTitle}
-                    onChange={(e) => setEditTitle(e.target.value)}
-                    placeholder="Bookmark title"
-                    className="flex-1 px-3 py-2 text-sm bg-background border border-border rounded-input focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all duration-100"
-                    disabled={editIsFetching}
-                  />
-                  <button 
-                    onClick={handleFetchEditTitle} 
-                    disabled={!editUrl || editIsFetching || !isValidUrl(editUrl)}
-                    className="px-3 py-2 text-sm btn-ghost border border-border rounded-input hover:bg-surface disabled:opacity-50 transition-all"
-                    title="Fetch title from URL"
-                  >
-                    <RefreshCw className={`w-4 h-4 ${editIsFetching ? 'animate-spin' : ''}`} />
-                  </button>
-                </div>
-                {editIsFetching && <p className="text-xs text-text-muted mt-1">Fetching title...</p>}
-              </div>
-            </div>
-            <div className="flex gap-2 justify-end mt-5">
-              <button onClick={handleCloseEditDialog} className="btn-ghost text-sm">
-                Cancel
-              </button>
-              <button 
-                onClick={handleSaveEdit} 
-                disabled={!editUrl.trim() || !isValidUrl(editUrl)} 
-                className="px-4 py-2 text-sm btn-primary disabled:opacity-50"
-              >
-                Save
-              </button>
-            </div>
-          </div>
+      ) : (
+        <div className="bookmarks-grid !grid-cols-[repeat(auto-fill,minmax(max(72px,calc((100%-31px)/4)),1fr))]">
+          {bookmarks.map((bookmark, index) => (
+            <BookmarkTile
+              key={bookmark.id}
+              bookmark={bookmark}
+              widgetId={widgetId}
+              dropEdge={getDropEdge(index)}
+              onEdit={() => setEditing(bookmark)}
+              onDelete={() => setDeleting(bookmark)}
+            />
+          ))}
         </div>
       )}
 
-      {showDeleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-          <div className="glass-modal rounded-lg p-5 max-w-xs mx-4 animate-modal-in">
-            <div className="flex items-center gap-2 mb-3">
-              <div className="w-8 h-8 rounded-full bg-red-500/10 flex items-center justify-center">
-                <AlertTriangle className="w-4 h-4 text-red-500" />
-              </div>
-              <h3 className="font-semibold">Delete bookmark?</h3>
-            </div>
-            <p className="text-sm text-text-secondary mb-4">This cannot be undone.</p>
-            <div className="flex gap-2 justify-end">
-              <button onClick={() => { setShowDeleteConfirm(false); setBookmarkToDelete(null); }} className="btn-ghost text-sm">
-                Cancel
-              </button>
-              <button onClick={handleConfirmDelete} className="px-3 py-1.5 text-sm bg-red-500 text-white rounded-button hover:bg-red-600 transition-all duration-150 active:scale-98">
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
+      {(showAddForm || isAdding) && <BookmarkDialog onSubmit={handleSubmit} onClose={closeAddForm} />}
+      {editing && <BookmarkDialog bookmark={editing} onSubmit={handleSubmit} onClose={() => setEditing(null)} />}
+      {deleting && (
+        <ConfirmDialog
+          title="Delete bookmark"
+          confirmLabel="Delete"
+          danger
+          onConfirm={() => {
+            save(bookmarks.filter(({ id }) => id !== deleting.id))
+            setDeleting(null)
+          }}
+          onCancel={() => setDeleting(null)}
+        >
+          <span className="[overflow-wrap:anywhere]">{deleting.title}</span> will be removed. This cannot be undone.
+        </ConfirmDialog>
       )}
     </div>
   )

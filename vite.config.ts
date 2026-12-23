@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite'
+import type { ResolvedConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
 import { rmSync } from 'fs'
@@ -8,11 +9,15 @@ import { rmSync } from 'fs'
 const NON_SHIPPING_DIST_ASSETS = ['screenshots', 'icon.svg', 'icon.png']
 
 function stripNonShippingAssets() {
+  let outDir = 'dist'
   return {
     name: 'strip-non-shipping-assets',
+    configResolved(config: ResolvedConfig) {
+      outDir = config.build.outDir
+    },
     closeBundle() {
       for (const asset of NON_SHIPPING_DIST_ASSETS) {
-        rmSync(resolve(__dirname, 'dist', asset), { recursive: true, force: true })
+        rmSync(resolve(__dirname, outDir, asset), { recursive: true, force: true })
       }
     },
   }

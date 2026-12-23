@@ -1,10 +1,12 @@
-import { logger } from '../utils/logger'
 import type { GoogleTask, GoogleTaskList } from '../types'
-import { authorizeGoogle, getGoogleAccessToken, reconnectGoogle, throwForBadResponse } from './googleAuth'
+import { authorizeGoogle, reconnectGoogle } from './googleAuth'
+import { fetchAllItems, googleFetch } from './googleCalendar'
 
-export const TASKS_SCOPES = ['https://www.googleapis.com/auth/tasks']
+const TASKS_SCOPES = ['https://www.googleapis.com/auth/tasks']
 
 const TASKS_API_BASE = 'https://tasks.googleapis.com/tasks/v1'
+
+export type GoogleTaskChanges = Partial<Pick<GoogleTask, 'title' | 'status' | 'completed'>>
 
 export function initiateGoogleTasksAuth(): Promise<string> {
   return authorizeGoogle(TASKS_SCOPES)
@@ -14,148 +16,43 @@ export function reconnectGoogleTasks(): Promise<string> {
   return reconnectGoogle(TASKS_SCOPES)
 }
 
-export function getTasksAccessToken(): Promise<string> {
-  return getGoogleAccessToken(TASKS_SCOPES)
+const tasksUrl = (taskListId: string) => `${TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks`
+const taskUrl = (taskListId: string, taskId: string) => `${tasksUrl(taskListId)}/${encodeURIComponent(taskId)}`
+
+const jsonBody = (method: string, body: GoogleTaskChanges): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export function fetchGoogleTaskLists(): Promise<GoogleTaskList[]> {
+  return fetchAllItems(TASKS_SCOPES, `${TASKS_API_BASE}/users/@me/lists`, {}, 'Failed to fetch task lists')
 }
 
-function toGoogleTask(item: any): GoogleTask {
-  return {
-    id: item.id,
-    title: item.title,
-    status: item.status,
-    completed: item.completed ?? null,
-    updated: item.updated,
-    due: item.due ?? null,
-    notes: item.notes,
-    position: item.position,
-  }
-}
-
-export async function fetchGoogleTaskLists(accessToken: string): Promise<GoogleTaskList[]> {
-  const response = await fetch(`${TASKS_API_BASE}/users/@me/lists`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  })
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to fetch task lists')
-  }
-
-  const data = await response.json()
-
-  return (data.items || []).map((item: any) => ({
-    id: item.id,
-    title: item.title,
-    selfLink: item.selfLink,
-  }))
-}
-
-export async function fetchGoogleTasks(
-  accessToken: string,
-  taskListId: string,
-  showCompleted: boolean
-): Promise<GoogleTask[]> {
-  const params = new URLSearchParams({
-    showCompleted: String(showCompleted),
-    showDeleted: 'false',
-    showHidden: 'true',
-    maxResults: '100',
-  })
-
-  const response = await fetch(
-    `${TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks?${params}`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
+export function fetchGoogleTasks(taskListId: string, showCompleted: boolean): Promise<GoogleTask[]> {
+  return fetchAllItems(
+    TASKS_SCOPES,
+    tasksUrl(taskListId),
+    { showCompleted: String(showCompleted), showDeleted: 'false', showHidden: 'true', maxResults: '100' },
+    'Failed to fetch tasks'
   )
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to fetch tasks')
-  }
-
-  const data = await response.json()
-  return (data.items || []).map(toGoogleTask)
 }
 
-export async function createGoogleTask(
-  accessToken: string,
-  taskListId: string,
-  title: string
-): Promise<GoogleTask> {
-  const response = await fetch(`${TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ title }),
-  })
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to create task')
-  }
-
-  return toGoogleTask(await response.json())
-}
-
-export async function updateGoogleTask(
-  accessToken: string,
-  taskListId: string,
-  taskId: string,
-  patch: Partial<Pick<GoogleTask, 'title' | 'status' | 'completed' | 'due' | 'notes'>>
-): Promise<GoogleTask> {
-  const response = await fetch(
-    `${TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
-    {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ id: taskId, ...patch }),
-    }
+export async function createGoogleTask(taskListId: string, title: string): Promise<GoogleTask> {
+  const response = await googleFetch(
+    TASKS_SCOPES,
+    tasksUrl(taskListId),
+    'Failed to create task',
+    jsonBody('POST', { title })
   )
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to update task')
-  }
-
-  return toGoogleTask(await response.json())
+  return response.json()
 }
 
-export async function deleteGoogleTask(
-  accessToken: string,
-  taskListId: string,
-  taskId: string
-): Promise<void> {
-  const response = await fetch(
-    `${TASKS_API_BASE}/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`,
-    {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
-  )
-
-  if (!response.ok) {
-    return throwForBadResponse(response, accessToken, 'Failed to delete task')
-  }
+/** PATCH keeps the fields that are not sent; PUT would erase the task's notes and due date. */
+export async function updateGoogleTask(taskListId: string, taskId: string, changes: GoogleTaskChanges): Promise<void> {
+  await googleFetch(TASKS_SCOPES, taskUrl(taskListId, taskId), 'Failed to update task', jsonBody('PATCH', changes))
 }
 
-export async function disconnectGoogleTasks(): Promise<void> {
-  try {
-    const token = await getTasksAccessToken().catch(() => null)
-
-    if (token) {
-      try {
-        await chrome.identity.removeCachedAuthToken({ token })
-      } catch (error) {
-        logger.error('Error removing cached Google Tasks token:', error)
-      }
-    }
-
-    try {
-      await chrome.identity.clearAllCachedAuthTokens()
-    } catch (error) {
-      logger.error('Error clearing cached Google auth tokens:', error)
-    }
-  } catch (error) {
-    logger.error('Error disconnecting Google Tasks:', error)
-  }
+export async function deleteGoogleTask(taskListId: string, taskId: string): Promise<void> {
+  await googleFetch(TASKS_SCOPES, taskUrl(taskListId, taskId), 'Failed to delete task', { method: 'DELETE' })
 }

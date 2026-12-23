@@ -1,7 +1,14 @@
+import type { XTweet } from './types'
+
 import { logger } from './utils/logger'
 import { recordVersionInstall, recordVersionUpdate } from './utils/version'
 import { getGrantedScopes, getManifestScopes, scopesDiffer } from './utils/authScopes'
 import { forceGoogleDriveReauth } from './services/googleDriveSync'
+
+export type XTimelineResponse =
+  | { status: 'ok'; tweets: XTweet[] }
+  | { status: 'signed-out' }
+  | { status: 'error'; error: string }
 
 chrome.runtime.onInstalled.addListener((details) => {
   const currentVersion = chrome.runtime.getManifest().version
@@ -31,55 +38,47 @@ async function checkOAuthScopeChanges(): Promise<void> {
 }
 
 chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
-  if (request.type === 'FETCH_PAGE_TITLE' && request.url) {
-    logger.info('[Background] Fetching title for:', request.url)
+  if (request.type === 'FETCH_PAGE_TITLE') {
     fetchPageTitle(request.url)
-      .then(title => {
-        logger.info('[Background] Fetched title:', title)
-        sendResponse({ success: true, title })
+      .catch((error) => {
+        logger.error('[Background] Page title fetch error:', error)
+        return null
       })
-      .catch(error => {
-        logger.error('[Background] Fetch error:', error)
-        sendResponse({ success: false, error: error.message })
-      })
+      .then((title) => sendResponse({ title }))
     return true
   }
 
   if (request.type === 'FETCH_X_TIMELINE') {
-    fetchXTimeline(request.cookies, request.timelineType)
-      .then(result => sendResponse(result))
-      .catch(error => {
+    fetchXTimeline(request.csrfToken, request.timelineType)
+      .catch((error): XTimelineResponse => {
         logger.error('[Background] X timeline fetch error:', error)
-        sendResponse({ success: false, error: error.message, tweets: [] })
+        const isTimeout = error instanceof DOMException && error.name === 'TimeoutError'
+        return { status: 'error', error: isTimeout ? 'X took too long to answer.' : 'X could not be reached.' }
       })
+      .then(sendResponse)
     return true
   }
 })
 
+// The title as it stands in the HTML, entities included: a worker has no DOM to decode them.
 async function fetchPageTitle(url: string): Promise<string | null> {
-  try {
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 5000)
-    
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { 'Accept': 'text/html,application/xhtml+xml' },
-      signal: controller.signal,
-    })
-    
-    clearTimeout(timeoutId)
-    
-    if (!response.ok) return null
-    
-    const text = await response.text()
-    const match = text.match(/<title[^>]*>([^<]+)<\/title>/i)
-    return match && match[1] ? match[1].trim() : null
-  } catch {
+  const response = await fetch(url, {
+    headers: { Accept: 'text/html,application/xhtml+xml' },
+    signal: AbortSignal.timeout(5000),
+  })
+  const contentType = response.headers.get('Content-Type') ?? ''
+  if (!response.ok || !/html/i.test(contentType)) {
+    await response.body?.cancel()
     return null
   }
-}
 
-import type { XTweet } from './types'
+  const bytes = await response.arrayBuffer()
+  const charsetPattern = /charset=["']?([\w-]+)/i
+  const head = new TextDecoder('latin1').decode(bytes.slice(0, 2048))
+  const charset = (contentType.match(charsetPattern) ?? head.match(charsetPattern))?.[1] ?? 'utf-8'
+  const title = new TextDecoder(charset).decode(bytes).match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]
+  return title?.replace(/\s+/g, ' ').trim() || null
+}
 
 // X GraphQL API query IDs (may need updating if X changes them)
 const X_QUERY_IDS = {
@@ -112,62 +111,41 @@ const X_FEATURES = {
 const X_BEARER_TOKEN = 'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA'
 
 async function fetchXTimeline(
-  cookies: { authToken: string; ct0: string },
+  csrfToken: string,
   timelineType: 'foryou' | 'following'
-): Promise<{ success: boolean; error?: string | null; tweets: XTweet[] }> {
-  const queryId = X_QUERY_IDS[timelineType]
+): Promise<XTimelineResponse> {
   const endpointName = timelineType === 'foryou' ? 'HomeTimeline' : 'HomeLatestTimeline'
-  const url = `https://x.com/i/api/graphql/${queryId}/${endpointName}`
 
-  const body = {
-    variables: {
-      count: 20,
-      includePromotedContent: true,
-      latestControlAvailable: true,
-      requestContext: 'launch',
-      withCommunity: true,
+  const response = await fetch(`https://x.com/i/api/graphql/${X_QUERY_IDS[timelineType]}/${endpointName}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Authorization': `Bearer ${X_BEARER_TOKEN}`,
+      'Content-Type': 'application/json',
+      'x-csrf-token': csrfToken,
+      'x-twitter-active-user': 'yes',
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-client-language': 'en',
     },
-    features: X_FEATURES,
-  }
-
-  try {
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 15000)
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${X_BEARER_TOKEN}`,
-        'Content-Type': 'application/json',
-        'x-csrf-token': cookies.ct0,
-        'x-twitter-active-user': 'yes',
-        'x-twitter-auth-type': 'OAuth2Session',
-        'x-twitter-client-language': 'en',
-        'Cookie': `auth_token=${cookies.authToken}; ct0=${cookies.ct0}`,
+    body: JSON.stringify({
+      variables: {
+        count: 20,
+        includePromotedContent: true,
+        latestControlAvailable: true,
+        requestContext: 'launch',
+        withCommunity: true,
       },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
+      features: X_FEATURES,
+    }),
+    signal: AbortSignal.timeout(15000),
+  })
 
-    clearTimeout(timeoutId)
+  if (response.status === 401 || response.status === 403) return { status: 'signed-out' }
+  if (response.status === 429) return { status: 'error', error: 'X allows no more requests for now. Try again later.' }
+  if (!response.ok) return { status: 'error', error: `X returned an error (${response.status}).` }
 
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '')
-      if (response.status === 401 || response.status === 403) {
-        return { success: false, error: 'Not authenticated. Please log in to x.com and try again.', tweets: [] }
-      }
-      return { success: false, error: `X API error (${response.status}): ${errorText.slice(0, 200)}`, tweets: [] }
-    }
-
-    const data = await response.json() as Record<string, unknown>
-    const tweets = parseTimelineResponse(data)
-    return { success: true, error: null, tweets }
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      return { success: false, error: 'Request timed out. Please try again.', tweets: [] }
-    }
-    throw error
-  }
+  const tweets = parseTimelineResponse(await response.json())
+  return tweets ? { status: 'ok', tweets } : { status: 'error', error: 'X sent an answer this widget cannot read.' }
 }
 
 function extractTweetFromResult(tweetResult: Record<string, unknown> | undefined): XTweet | null {
@@ -217,15 +195,10 @@ function extractTweetFromResult(tweetResult: Record<string, unknown> | undefined
     }
   }
 
-  if (quotedTweet) {
-    logger.info('[Background] Extracted quoted tweet for', restId, quotedTweet)
-  }
-
   let replyTo: XTweet | undefined
   const inReplyToStatusIdStr = legacy.in_reply_to_status_id_str as string | undefined
   const inReplyToScreenName = legacy.in_reply_to_screen_name as string | undefined
   if (inReplyToStatusIdStr && inReplyToScreenName) {
-    logger.info('[Background] Found reply for tweet', restId, 'replying to', inReplyToScreenName)
     replyTo = {
       id: inReplyToStatusIdStr,
       authorName: inReplyToScreenName,
@@ -249,73 +222,31 @@ function extractTweetFromResult(tweetResult: Record<string, unknown> | undefined
   }
 }
 
-function parseTimelineResponse(data: Record<string, unknown>): XTweet[] {
-  const tweets: XTweet[] = []
-
-  try {
-    const dataData = data.data as Record<string, unknown> | undefined
-    const homeWrapper = dataData?.home as Record<string, unknown> | undefined
-    const home = homeWrapper?.home as Record<string, unknown> | undefined
-    
-    const homeTimeline = home?.home_timeline_urt ?? homeWrapper?.home_timeline_urt
-    const timeline = (homeTimeline ?? null) as Record<string, unknown> | null
-    const instructions = timeline?.instructions as Array<Record<string, unknown>> | undefined
-
-    if (!instructions) return tweets
-
-    logger.info('[Background] Parsing data:', { 
-      hasHome: !!home, 
-      hasTimeline: !!timeline, 
-      instructionsCount: instructions?.length 
-    })
-
-    if (!instructions) return tweets
-
-    for (const instruction of instructions) {
-      const entries = instruction.entries as Array<Record<string, unknown>> | undefined
-      if (!entries) continue
-
-      for (const entry of entries) {
-        const content = entry.content as Record<string, unknown> | undefined
-        if (!content) continue
-
-        const typename = content.__typename as string | undefined
-
-        if (typename === 'TimelineTimelineItem') {
-          const itemContent = content.itemContent as Record<string, unknown> | undefined
-          if (!itemContent) continue
-
-          if (itemContent.promotedMetadata) continue
-
-          const tweetResult = itemContent.tweet_results as Record<string, unknown> | undefined
-          const tweet = tweetResult?.result as Record<string, unknown> | undefined
-          const extractedTweet = extractTweetFromResult(tweet)
-          if (extractedTweet) {
-            tweets.push(extractedTweet)
-          }
-        } else if (typename === 'TimelineTimelineModule') {
-          const items = content.items as Array<Record<string, unknown>> | undefined
-          if (!items) continue
-
-          for (const item of items) {
-            const itemContent = item.itemContent as Record<string, unknown> | undefined
-            if (!itemContent) continue
-
-            const tweetResult = itemContent.tweet_results as Record<string, unknown> | undefined
-            const tweet = tweetResult?.result as Record<string, unknown> | undefined
-            const extractedTweet = extractTweetFromResult(tweet)
-            if (extractedTweet) {
-              tweets.push(extractedTweet)
-            }
-          }
-        }
-      }
-    }
-  } catch (error) {
-    logger.error('[Background] Failed to parse X timeline response:', error)
+interface TimelineItem {
+  itemContent?: {
+    promotedMetadata?: unknown
+    tweet_results?: { result?: Record<string, unknown> }
   }
-
-  return tweets
 }
 
-export {}
+interface HomeTimeline {
+  instructions?: { entries?: { content?: TimelineItem & { items?: { item?: TimelineItem }[] } }[] }[]
+}
+
+interface HomeResponse {
+  data?: { home?: { home_timeline_urt?: HomeTimeline; home?: { home_timeline_urt?: HomeTimeline } } }
+}
+
+/** The posts of the timeline without ads, or null when the answer holds no timeline. */
+function parseTimelineResponse({ data }: HomeResponse): XTweet[] | null {
+  const timeline = data?.home?.home?.home_timeline_urt ?? data?.home?.home_timeline_urt
+  if (!timeline?.instructions) return null
+
+  return timeline.instructions
+    .flatMap(({ entries = [] }) => entries)
+    // An entry is one post, or a module that holds the posts of a conversation.
+    .flatMap(({ content }) => content?.items?.map(({ item }) => item) ?? [content])
+    .filter((item) => !item?.itemContent?.promotedMetadata)
+    .map((item) => extractTweetFromResult(item?.itemContent?.tweet_results?.result))
+    .filter((tweet): tweet is XTweet => tweet !== null)
+}

@@ -1,5 +1,6 @@
-import React, { Component, ErrorInfo, ReactNode } from 'react'
-import { AlertTriangle } from 'lucide-react'
+import { Component } from 'react'
+import type { ErrorInfo, ReactNode } from 'react'
+
 import { logger } from '../utils/logger'
 
 interface Props {
@@ -7,123 +8,72 @@ interface Props {
 }
 
 interface State {
-  hasError: boolean
   error: Error | null
-  errorInfo: ErrorInfo | null
 }
 
-/**
- * ErrorBoundary component that catches React component errors
- * and displays a friendly error message instead of crashing the app
- */
 export class ErrorBoundary extends Component<Props, State> {
-  constructor(props: Props) {
-    super(props)
-    this.state = {
-      hasError: false,
-      error: null,
-      errorInfo: null,
-    }
-  }
+  state: State = { error: null }
 
   static getDerivedStateFromError(error: Error): State {
-    // Update state so the next render will show the fallback UI
-    return {
-      hasError: true,
-      error,
-      errorInfo: null,
-    }
+    return { error }
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    // Log the error to console
-    logger.error('ErrorBoundary caught an error:', error)
-    logger.error('Error Info:', errorInfo)
-
-    // Log to our logger utility
-    logger.error('React Error Boundary caught error:', {
-      message: error.message,
-      stack: error.stack,
-      componentStack: errorInfo.componentStack,
-    })
-
-    // Update state with error info
-    this.setState({
-      error,
-      errorInfo,
-    })
-  }
-
-  handleReset = () => {
-    this.setState({
-      hasError: false,
-      error: null,
-      errorInfo: null,
-    })
-  }
-
-  handleReload = () => {
-    window.location.reload()
+    logger.error('React error boundary caught an error:', error, errorInfo.componentStack)
   }
 
   render() {
-    if (this.state.hasError) {
-      return (
-        <div className="min-h-screen flex items-center justify-center bg-background px-4">
-          <div className="max-w-md w-full bg-surface-elevated rounded-lg shadow-lg p-8 border border-border-subtle">
-            <div className="text-center">
-              <div className="mx-auto flex items-center justify-center h-16 w-16 rounded-full bg-red-500/10 mb-4">
-                <AlertTriangle className="h-10 w-10 text-red-500" />
-              </div>
+    const { error } = this.state
+    if (!error) return this.props.children
 
-              <h1 className="text-2xl font-bold text-text mb-2">
-                Something went wrong
-              </h1>
-
-              <p className="text-text-secondary mb-6">
-                The application encountered an unexpected error. You can try
-                resetting the app or reloading the page.
-              </p>
-
-              {import.meta.env.DEV && this.state.error && (
-                <details className="mb-6 text-left">
-                  <summary className="cursor-pointer text-sm font-medium text-text-secondary hover:text-text mb-2">
-                    Error Details (Development)
-                  </summary>
-                  <div className="bg-surface rounded p-3 text-xs font-mono text-text-secondary overflow-auto max-h-40 border border-border-subtle">
-                    <div className="font-bold mb-1 text-text">{this.state.error.toString()}</div>
-                    {this.state.error.stack && (
-                      <pre className="whitespace-pre-wrap">{this.state.error.stack}</pre>
-                    )}
-                  </div>
-                </details>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-3">
-                <button
-                  onClick={this.handleReset}
-                  className="flex-1 px-4 py-2 bg-primary hover:opacity-90 text-white font-medium rounded-button transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
-                >
-                  Try Again
-                </button>
-                <button
-                  onClick={this.handleReload}
-                  className="flex-1 px-4 py-2 bg-surface hover:bg-surface/80 text-text font-medium rounded-button border border-border transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
-                >
-                  Reload Page
-                </button>
-              </div>
-
-              <p className="mt-6 text-sm text-text-muted">
-                If this problem persists, you can try clearing your browser data
-                or contact support.
-              </p>
-            </div>
+    return (
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div className="widget w-full max-w-md" role="alert">
+          <h1 className="dialog-title">Something went wrong</h1>
+          <p className="mt-2 text-sm text-ink-secondary">
+            The dashboard stopped unexpectedly. Your pages and widgets are still saved.
+          </p>
+          <details className="mt-4 text-xs text-ink-muted">
+            <summary className="cursor-pointer">Error details</summary>
+            <pre className="panel mt-2 max-h-40 overflow-auto whitespace-pre-wrap p-3">{error.stack ?? error.message}</pre>
+          </details>
+          <div className="mt-4 flex gap-2">
+            <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
+              Reload
+            </button>
+            <button type="button" className="btn btn-ghost" onClick={() => this.setState({ error: null })}>
+              Try again
+            </button>
           </div>
         </div>
-      )
-    }
+      </div>
+    )
+  }
+}
 
-    return this.props.children
+/** Keeps a crash inside one card so the rest of the page stays usable. */
+export class WidgetErrorBoundary extends Component<Props, State> {
+  state: State = { error: null }
+
+  static getDerivedStateFromError(error: Error): State {
+    return { error }
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    logger.error('Widget crashed:', error, errorInfo.componentStack)
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children
+
+    return (
+      <div className="empty" role="alert">
+        <p className="empty-title">This widget stopped working</p>
+        <p className="empty-text">{this.state.error.message}</p>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => this.setState({ error: null })}>
+          Try again
+        </button>
+      </div>
+    )
   }
 }

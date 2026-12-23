@@ -1,49 +1,30 @@
-import type { Tombstone, TombstoneStore } from '../types'
+import type { Page, Tombstone, TombstoneStore } from '../types'
 
-import { getFromStorage, setToStorage } from './storage'
+import { getFromStorage, updateStorage, withStorageLock, writeItems } from './storage'
+import type { StorageWriteResult } from './storage'
 
-const TOMBSTONE_KEY = 'sync_tombstones'
+export const TOMBSTONE_KEY = 'sync_tombstones'
 
 // Tombstones older than this are pruned. 30 days is a safe margin: any device
 // that syncs at least monthly will have converged on the deletion by then, so
 // keeping the tombstone longer serves no purpose and the storage grows forever.
 const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
-export async function getTombstones(): Promise<TombstoneStore> {
-  const result = await getFromStorage<TombstoneStore>(TOMBSTONE_KEY)
-  return result.data ?? {}
-}
-
-export async function setTombstones(store: TombstoneStore): Promise<void> {
-  await setToStorage({ [TOMBSTONE_KEY]: store })
-}
-
-export async function addTombstone(
-  kind: Tombstone['kind'],
-  id: string,
-  deletedAt: string = new Date().toISOString()
-): Promise<void> {
-  const store = await getTombstones()
-  store[id] = { kind, id, deletedAt }
-  await setTombstones(store)
+// One write: pages saved without the tombstone would come back with the next sync.
+export function savePagesWithTombstone(pages: Page[], kind: Tombstone['kind'], id: string): Promise<StorageWriteResult> {
+  return withStorageLock(async () => {
+    const { data: store, error } = await getFromStorage<TombstoneStore>(TOMBSTONE_KEY)
+    if (error) return { success: false, error }
+    return writeItems({ pages, [TOMBSTONE_KEY]: { ...store, [id]: { kind, id, deletedAt: new Date().toISOString() } } })
+  })
 }
 
 export async function pruneTombstones(now: Date = new Date()): Promise<void> {
-  const store = await getTombstones()
   const cutoff = now.getTime() - TOMBSTONE_TTL_MS
-  let changed = false
 
-  for (const id of Object.keys(store)) {
-    const deletedAt = Date.parse(store[id].deletedAt)
-    if (Number.isNaN(deletedAt) || deletedAt < cutoff) {
-      delete store[id]
-      changed = true
-    }
-  }
-
-  if (changed) {
-    await setTombstones(store)
-  }
+  await updateStorage<TombstoneStore>(TOMBSTONE_KEY, (store) =>
+    Object.fromEntries(Object.entries(store ?? {}).filter(([, { deletedAt }]) => Date.parse(deletedAt) >= cutoff))
+  )
 }
 
 // Merge two tombstone stores by id, keeping the latest deletedAt per id.

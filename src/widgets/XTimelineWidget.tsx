@@ -1,529 +1,263 @@
-import { useState, useEffect, useCallback, useRef, memo, useMemo } from 'react'
-import { Twitter, AlertTriangle, RefreshCw, Pause, Play, RotateCcw, ExternalLink } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+import { ChevronLeft, ChevronRight, ChevronsLeft, Pause, Play, RefreshCw } from 'lucide-react'
+
+import type { XTimelineResponse } from '../background'
 import type { XTimelineWidgetConfig, XTweet } from '../types'
+
 import { UpdatedAgo } from '../components/UpdatedAgo'
-import {
-  invalidateWidgetCache,
-  readWidgetCache,
-  widgetCacheKey,
-  writeWidgetCache,
-} from '../services/widgetCache'
+import { WidgetActions, WidgetSubtitle } from '../components/WidgetSlots'
+import { invalidateWidgetCache, readWidgetCache, widgetCacheKey, writeWidgetCache } from '../services/widgetCache'
+import { logger } from '../utils/logger'
+import { TweetRow } from './x-timeline/TweetRow'
 
 interface XTimelineWidgetProps {
   widgetId: string
-  title: string
   config: XTimelineWidgetConfig
 }
 
-interface TimelineState {
-  tweets: XTweet[]
-  loading: boolean
-  error: string | null
-  authenticated: boolean
+const LOAD_ERROR = 'The timeline could not be loaded.'
+
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
+
+async function getCsrfToken(): Promise<string | null> {
+  const cookies = await chrome.cookies.getAll({ domain: '.x.com' })
+  const valueOf = (name: string) => cookies.find((cookie) => cookie.name === name)?.value
+  return valueOf('auth_token') ? (valueOf('ct0') ?? null) : null
 }
 
-function formatRelativeTime(createdAt: string): string {
+async function requestTimeline(timelineType: XTimelineWidgetConfig['timelineType']): Promise<XTimelineResponse> {
   try {
-    const date = new Date(createdAt)
-    const now = new Date()
-    const diffMs = now.getTime() - date.getTime()
-    const diffSec = Math.floor(diffMs / 1000)
-    const diffMin = Math.floor(diffSec / 60)
-    const diffHour = Math.floor(diffMin / 60)
-    const diffDay = Math.floor(diffHour / 24)
-
-    if (diffSec < 60) return `${diffSec}s`
-    if (diffMin < 60) return `${diffMin}m`
-    if (diffHour < 24) return `${diffHour}h`
-    if (diffDay < 7) return `${diffDay}d`
-    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-  } catch {
-    return ''
+    const csrfToken = await getCsrfToken()
+    if (!csrfToken) return { status: 'signed-out' }
+    const response = await chrome.runtime.sendMessage({ type: 'FETCH_X_TIMELINE', csrfToken, timelineType })
+    return response ?? { status: 'error', error: LOAD_ERROR }
+  } catch (error) {
+    logger.error('Failed to request the X timeline:', error)
+    return { status: 'error', error: LOAD_ERROR }
   }
 }
 
-const URL_REGEX = /(https?:\/\/[^\s]+)|(@\w+)/g
-
-function renderTweetText(text: string) {
-  const parts = text.split(URL_REGEX)
-  return parts.map((part, index) => {
-    if (!part) return null
-    if (part.startsWith('http')) {
-      return (
-        <a
-          key={index}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          draggable={false}
-          className="text-primary hover:underline"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {part}
-        </a>
-      )
-    }
-    if (part.startsWith('@')) {
-      const username = part.slice(1)
-      return (
-        <a
-          key={index}
-          href={`https://x.com/${username}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          draggable={false}
-          className="text-primary hover:underline"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {part}
-        </a>
-      )
-    }
-    return part
-  })
+export function XTimelineWidget({ widgetId, config }: XTimelineWidgetProps) {
+  const timelineType = config.timelineType || 'following'
+  // A new key starts over, so the two timelines never mix.
+  return <Timeline key={timelineType} widgetId={widgetId} config={{ ...config, timelineType }} />
 }
 
-function NestedTweet({ tweet }: { tweet: XTweet }) {
-  if (!tweet.text && !tweet.authorHandle) return null
-
-  return (
-    <div className="mt-2 ml-2 pl-3 border-l-2 border-border/60">
-      <div className="flex items-center gap-1.5 min-w-0">
-        <a
-          href={`https://x.com/${tweet.authorHandle}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          draggable={false}
-          className="flex-shrink-0"
-        >
-          {tweet.authorProfileImage ? (
-            <img
-              src={tweet.authorProfileImage.replace('_normal', '_mini')}
-              alt=""
-              draggable={false}
-              className="w-4 h-4 rounded-full"
-            />
-          ) : (
-            <div className="w-4 h-4 rounded-full bg-surface flex items-center justify-center">
-              <Twitter className="w-2 h-2 text-text-muted" />
-            </div>
-          )}
-        </a>
-        <a
-          href={`https://x.com/${tweet.authorHandle}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          draggable={false}
-          className="text-xs font-medium text-text-secondary truncate hover:underline"
-        >
-          {tweet.authorName}
-        </a>
-        <a
-          href={`https://x.com/${tweet.authorHandle}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          draggable={false}
-          className="text-[10px] text-text-muted truncate hover:underline"
-        >
-          @{tweet.authorHandle}
-        </a>
-        {tweet.createdAt && (
-          <span className="text-[10px] text-text-muted flex-shrink-0">
-            {formatRelativeTime(tweet.createdAt)}
-          </span>
-        )}
-      </div>
-      {tweet.text && (
-        <p className="text-xs text-text-muted leading-snug mt-0.5 break-words line-clamp-2">
-          {renderTweetText(tweet.text)}
-        </p>
-      )}
-    </div>
-  )
-}
-
-export const XTimelineWidget = memo(function XTimelineWidget({ widgetId, title, config }: XTimelineWidgetProps) {
-  const cacheKey = widgetCacheKey('x-timeline', widgetId, config.timelineType || 'following')
-  const [initialHit] = useState(() => readWidgetCache<XTweet[]>(cacheKey))
-  const [fetchedAt, setFetchedAt] = useState<number | null>(initialHit?.fetchedAt ?? null)
-  const [state, setState] = useState<TimelineState>({
-    tweets: initialHit?.data ?? [],
-    loading: false,
-    error: null,
-    authenticated: !!initialHit,
-  })
-  const [refreshing, setRefreshing] = useState(false)
-  const [currentPage, setCurrentPage] = useState(0)
+function Timeline({ widgetId, config }: Omit<XTimelineWidgetProps, 'title'>) {
+  const { timelineType } = config
+  const cacheKey = widgetCacheKey('x-timeline', widgetId, timelineType)
+  const [cached] = useState(() => readWidgetCache<XTweet[]>(cacheKey))
+  const [tweets, setTweets] = useState(cached?.data ?? null)
+  const [fetchedAt, setFetchedAt] = useState(cached?.fetchedAt ?? null)
+  const [error, setError] = useState<string | null>(null)
+  const [isSignedOut, setIsSignedOut] = useState(false)
+  const [isLoading, setIsLoading] = useState(false)
+  const [selectedPage, setSelectedPage] = useState(0)
   const [isPaused, setIsPaused] = useState(false)
-  const skipFreshMountRef = useRef(!!initialHit?.fresh)
-  const servedKeyRef = useRef(initialHit ? cacheKey : null)
-  const cacheKeyRef = useRef(cacheKey)
-  cacheKeyRef.current = cacheKey
+  const [isBeingRead, setIsBeingRead] = useState(false)
+  const lastLoadRef = useRef(cached?.fetchedAt ?? 0)
 
-  const tweetsPerPage = Math.max(1, Math.min(10, config.tweetsPerPage || 3))
-  const scrollIntervalSeconds = Math.max(3, Math.min(30, config.scrollIntervalSeconds || 5))
+  const pageSize = clamp(config.tweetsPerPage || 3, 1, 10)
+  const scrollMs = clamp(config.scrollIntervalSeconds || 5, 3, 30) * 1000
+  const refreshMs = clamp(config.refreshMinutes || 5, 1, 60) * 60 * 1000
+  const pageCount = Math.ceil((tweets?.length ?? 0) / pageSize)
+  const page = Math.min(selectedPage, Math.max(0, pageCount - 1))
 
-  const totalPages = useMemo(() => {
-    return Math.ceil(state.tweets.length / tweetsPerPage)
-  }, [state.tweets.length, tweetsPerPage])
+  const showSignedOut = useCallback(() => {
+    invalidateWidgetCache(widgetId, 'x-timeline')
+    setTweets(null)
+    setFetchedAt(null)
+    setError(null)
+    setIsSignedOut(true)
+  }, [widgetId])
 
-  const visibleTweets = useMemo(() => {
-    const start = currentPage * tweetsPerPage
-    return state.tweets.slice(start, start + tweetsPerPage)
-  }, [state.tweets, currentPage, tweetsPerPage])
+  const load = useCallback(async () => {
+    lastLoadRef.current = Date.now()
+    setIsLoading(true)
+    const response = await requestTimeline(timelineType)
+    setIsLoading(false)
 
-  const getXCookies = useCallback(async (): Promise<{ authToken: string; ct0: string } | null> => {
-    try {
-      const cookies = await chrome.cookies.getAll({ domain: '.x.com' })
-      const authToken = cookies.find((c) => c.name === 'auth_token')?.value
-      const ct0 = cookies.find((c) => c.name === 'ct0')?.value
-      if (!authToken || !ct0) return null
-      return { authToken, ct0 }
-    } catch {
-      return null
+    if (response.status === 'signed-out') {
+      showSignedOut()
+    } else if (response.status === 'error') {
+      setIsSignedOut(false)
+      setError(response.error)
+    } else {
+      setFetchedAt(writeWidgetCache('x-timeline', widgetId, cacheKey, response.tweets))
+      setTweets(response.tweets)
+      setIsSignedOut(false)
+      setError(null)
     }
-  }, [])
-
-  const fetchTimeline = useCallback(
-    async (showRefreshSpinner = false) => {
-      if (showRefreshSpinner) {
-        setRefreshing(true)
-      } else {
-        setState((prev) => ({ ...prev, loading: true, error: null }))
-      }
-
-      const requestKey = cacheKey
-      try {
-        const cookies = await getXCookies()
-        if (!cookies) {
-          invalidateWidgetCache(widgetId, 'x-timeline')
-          setFetchedAt(null)
-          setState((prev) => ({
-            ...prev,
-            loading: false,
-            refreshing: false,
-            error: null,
-            authenticated: false,
-            tweets: [],
-          }))
-          setRefreshing(false)
-          return
-        }
-
-        const response = await chrome.runtime.sendMessage({
-          type: 'FETCH_X_TIMELINE',
-          cookies,
-          timelineType: config.timelineType || 'following',
-        })
-
-        if (response?.success) {
-          const writtenAt = writeWidgetCache('x-timeline', widgetId, requestKey, response.tweets || [])
-          if (requestKey !== cacheKeyRef.current) return
-          servedKeyRef.current = requestKey
-          setFetchedAt(writtenAt)
-          setState({
-            tweets: response.tweets || [],
-            loading: false,
-            error: null,
-            authenticated: true,
-          })
-          setCurrentPage(0)
-        } else {
-          invalidateWidgetCache(widgetId, 'x-timeline')
-          setFetchedAt(null)
-          setState({
-            tweets: [],
-            loading: false,
-            error: response?.error || 'Failed to fetch timeline',
-            authenticated: !(
-              response?.error?.includes('Not authenticated') ||
-              response?.error?.includes('log in')
-            ),
-          })
-        }
-      } catch {
-        invalidateWidgetCache(widgetId, 'x-timeline')
-        setFetchedAt(null)
-        setState((prev) => ({
-          ...prev,
-          loading: false,
-          error: 'Failed to communicate with background worker',
-        }))
-      } finally {
-        if (showRefreshSpinner) setRefreshing(false)
-      }
-    },
-    [config.timelineType, getXCookies, widgetId, cacheKey]
-  )
+  }, [cacheKey, showSignedOut, timelineType, widgetId])
 
   useEffect(() => {
-    getXCookies().then((cookies) => {
-      if (!cookies) {
-        invalidateWidgetCache(widgetId, 'x-timeline')
-        setFetchedAt(null)
-        setState((prev) => ({ ...prev, authenticated: false, tweets: [] }))
-        return
-      }
-      setState((prev) => ({ ...prev, authenticated: true }))
-    })
-  }, [getXCookies, widgetId])
-
-  useEffect(() => {
-    if (skipFreshMountRef.current) {
-      skipFreshMountRef.current = false
+    if (!cached?.fresh) {
+      void load()
       return
     }
-    fetchTimeline(servedKeyRef.current === cacheKey)
-  }, [fetchTimeline, cacheKey])
+    getCsrfToken()
+      .then((token) => {
+        if (!token) showSignedOut()
+      })
+      .catch((cause) => logger.error('Failed to read the X cookies:', cause))
+  }, [cached, load, showSignedOut])
 
+  // A hidden tab does not refresh, it catches up when it is shown again.
   useEffect(() => {
-    const minutes = Math.max(1, Math.min(config.refreshMinutes || 5, 60))
-    const intervalMs = minutes * 60 * 1000
+    const refreshWhenDue = () => {
+      if (!document.hidden && Date.now() - lastLoadRef.current >= refreshMs) void load()
+    }
+    const interval = setInterval(refreshWhenDue, 30 * 1000)
+    document.addEventListener('visibilitychange', refreshWhenDue)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', refreshWhenDue)
+    }
+  }, [load, refreshMs])
 
-    const interval = setInterval(() => {
-      fetchTimeline()
-    }, intervalMs)
-
-    return () => clearInterval(interval)
-  }, [config.refreshMinutes, fetchTimeline])
-
+  // Runs again after each page change, so a page picked by hand gets its full time.
   useEffect(() => {
-    if (isPaused || state.tweets.length === 0 || totalPages <= 1) return
-
+    if (isPaused || isBeingRead || pageCount <= 1) return
     const interval = setInterval(() => {
-      setCurrentPage((prev) => (prev + 1) % totalPages)
-    }, scrollIntervalSeconds * 1000)
-
+      if (!document.hidden) setSelectedPage((page + 1) % pageCount)
+    }, scrollMs)
     return () => clearInterval(interval)
-  }, [isPaused, totalPages, scrollIntervalSeconds, state.tweets.length])
+  }, [isPaused, isBeingRead, page, pageCount, scrollMs])
 
-  const handleReset = useCallback(() => {
-    setCurrentPage(0)
-  }, [])
+  const retryButton = (label: string) => (
+    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()} disabled={isLoading}>
+      {isLoading ? 'Checking...' : label}
+    </button>
+  )
 
-  const handleTogglePause = useCallback(() => {
-    setIsPaused((prev) => !prev)
-  }, [])
-
-  const getContent = useMemo(() => {
-    if (!state.authenticated && !state.loading) {
+  const renderBody = () => {
+    if (isSignedOut) {
       return (
-        <div className="flex flex-col items-center justify-center flex-1 px-2">
-          <div className="w-12 h-12 rounded-xl bg-secondary/10 flex items-center justify-center mb-3">
-            <Twitter className="w-6 h-6 text-secondary" />
-          </div>
-          <h3 className="text-sm font-semibold mb-1">{title}</h3>
-          <p className="text-text-muted text-xs text-center mb-3">
-            Please log in to{' '}
-            <a
-              href="https://x.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary hover:underline"
-            >
+        <div className="empty">
+          <p className="empty-title">Sign in to X</p>
+          <p className="empty-text">
+            This widget uses your X session in this browser. Sign in at{' '}
+            <a className="link" href="https://x.com" target="_blank" rel="noopener noreferrer">
               x.com
             </a>
+            , then check again.
           </p>
-          <button
-            onClick={() => fetchTimeline(true)}
-            disabled={refreshing}
-            className="p-2 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150 disabled:opacity-50"
-            title="Check authentication"
-          >
-            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
+          {retryButton('Check again')}
         </div>
       )
     }
-
-    if (state.loading) {
-      return (
-        <div className="flex flex-col items-center justify-center flex-1">
-          <div className="w-12 h-12 rounded-xl bg-secondary/10 flex items-center justify-center mb-3">
-            <Twitter className="w-6 h-6 text-secondary animate-pulse" />
-          </div>
-          <h3 className="text-sm font-semibold mb-1">{title}</h3>
-          <p className="text-neutral text-xs">Loading...</p>
+    if (!tweets) {
+      return error ? (
+        <div className="empty" role="alert">
+          <p className="empty-title">Could not load the timeline</p>
+          <p className="empty-text [overflow-wrap:anywhere]">{error}</p>
+          {retryButton('Try again')}
         </div>
-      )
-    }
-
-    if (state.error) {
-      return (
-        <div className="flex flex-col items-center justify-center flex-1 px-2">
-          <div className="w-12 h-12 rounded-xl bg-red-500/10 flex items-center justify-center mb-3">
-            <AlertTriangle className="w-6 h-6 text-red-500" />
-          </div>
-          <h3 className="text-sm font-semibold mb-1">{title}</h3>
-          <p className="text-text-muted text-xs text-center text-red-500 mb-2">{state.error}</p>
-          <button
-            onClick={() => fetchTimeline(true)}
-            disabled={refreshing}
-            className="p-2 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150 disabled:opacity-50"
-            title="Retry"
-          >
-            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      )
-    }
-
-    if (state.tweets.length === 0) {
-      return (
-        <div className="flex flex-col items-center justify-center flex-1 px-2">
-          <div className="w-12 h-12 rounded-xl bg-secondary/10 flex items-center justify-center mb-3">
-            <Twitter className="w-6 h-6 text-secondary" />
-          </div>
-          <h3 className="text-sm font-semibold mb-1">{title}</h3>
-          <p className="text-text-muted text-xs text-center mb-2">No tweets found</p>
-          <button
-            onClick={() => fetchTimeline(true)}
-            disabled={refreshing}
-            className="p-2 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150 disabled:opacity-50"
-            title="Refresh"
-          >
-            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      )
-    }
-
-    return (
-      <>
-        <div className="flex-1 overflow-hidden">
-          {visibleTweets.map((tweet) => (
-            <div
-              key={tweet.id}
-              className="px-2 py-2.5 hover:bg-surface/60 rounded-lg transition-colors duration-150 group"
-            >
-              <div className="flex items-start gap-2.5">
-                <a
-                  href={`https://x.com/${tweet.authorHandle}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  draggable={false}
-                  className="flex-shrink-0 mt-0.5"
-                >
-                  {tweet.authorProfileImage ? (
-                    <img
-                      src={tweet.authorProfileImage.replace('_normal', '_bigger')}
-                      alt=""
-                      draggable={false}
-                      className="w-8 h-8 rounded-full"
-                    />
-                  ) : (
-                    <div className="w-8 h-8 rounded-full bg-surface flex items-center justify-center">
-                      <Twitter className="w-3.5 h-3.5 text-text-muted" />
-                    </div>
-                  )}
-                </a>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1 min-w-0">
-                    <a
-                      href={`https://x.com/${tweet.authorHandle}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      draggable={false}
-                      className="text-sm font-semibold text-text truncate hover:underline"
-                    >
-                      {tweet.authorName}
-                    </a>
-                    <a
-                      href={`https://x.com/${tweet.authorHandle}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      draggable={false}
-                      className="text-xs text-text-muted truncate hover:underline"
-                    >
-                      @{tweet.authorHandle}
-                    </a>
-                    <span className="text-xs text-text-muted flex-shrink-0">
-                      {formatRelativeTime(tweet.createdAt)}
-                    </span>
-                    <a
-                      href={tweet.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      draggable={false}
-                      className="p-1 text-text-muted hover:text-primary rounded-button transition-all duration-150 opacity-0 group-hover:opacity-100 flex-shrink-0"
-                      title="Open tweet"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </div>
-                  {tweet.replyTo && (
-                    <p className="text-[10px] text-text-muted mb-0.5">
-                      Replying to @{tweet.replyTo.authorHandle}
-                    </p>
-                  )}
-                  <p className="text-sm text-text-secondary leading-snug mt-0.5 break-words line-clamp-3">
-                    {renderTweetText(tweet.text)}
-                  </p>
-                  {tweet.quotedTweet && <NestedTweet tweet={tweet.quotedTweet} />}
-                </div>
-              </div>
-            </div>
+      ) : (
+        <div className="flex flex-col gap-2" role="status" aria-label="Loading the timeline">
+          {Array.from({ length: pageSize }, (_, index) => (
+            <div key={index} className="skeleton h-14" />
           ))}
         </div>
-        {totalPages > 1 && (
-          <div className="flex items-center justify-center gap-1.5 pt-2 border-t border-border/50">
-            {Array.from({ length: totalPages }, (_, i) => (
-              <button
-                key={i}
-                onClick={() => setCurrentPage(i)}
-                className={`w-1.5 h-1.5 rounded-full transition-all duration-200 ${
-                  i === currentPage
-                    ? 'bg-primary w-3'
-                    : 'bg-text-muted/30 hover:bg-text-muted/50'
-                }`}
-                title={`Page ${i + 1}`}
-              />
-            ))}
-          </div>
+      )
+    }
+    if (tweets.length === 0) {
+      return (
+        <div className="empty">
+          <p className="empty-title">No posts</p>
+          <p className="empty-text">This timeline is empty right now.</p>
+          {retryButton('Refresh')}
+        </div>
+      )
+    }
+    return (
+      <>
+        {error && (
+          <p className="notice notice-error mb-2 [overflow-wrap:anywhere]" role="alert">
+            Could not refresh. {error}
+          </p>
         )}
+        <ul
+          className="flex flex-col"
+          onMouseEnter={() => setIsBeingRead(true)}
+          onMouseLeave={() => setIsBeingRead(false)}
+          onFocus={() => setIsBeingRead(true)}
+          onBlur={() => setIsBeingRead(false)}
+        >
+          {tweets.slice(page * pageSize, (page + 1) * pageSize).map((tweet) => (
+            <TweetRow key={tweet.id} tweet={tweet} />
+          ))}
+        </ul>
+        <div className="mt-auto flex min-h-[22px] items-center justify-between gap-2 pt-2">
+          <span className="meta">
+            {pageCount > 1 && `${page + 1} of ${pageCount}`}
+            <UpdatedAgo fetchedAt={fetchedAt} className={pageCount > 1 ? 'ml-2' : ''} />
+          </span>
+          {pageCount > 1 && (
+            <div className="cal-nav">
+              <button
+                type="button"
+                title="First page"
+                aria-label="First page"
+                disabled={page === 0}
+                className="disabled:cursor-not-allowed disabled:opacity-45"
+                onClick={() => setSelectedPage(0)}
+              >
+                <ChevronsLeft size={12} />
+              </button>
+              <button
+                type="button"
+                title="Previous page"
+                aria-label="Previous page"
+                onClick={() => setSelectedPage((page + pageCount - 1) % pageCount)}
+              >
+                <ChevronLeft size={12} />
+              </button>
+              <button
+                type="button"
+                title="Next page"
+                aria-label="Next page"
+                onClick={() => setSelectedPage((page + 1) % pageCount)}
+              >
+                <ChevronRight size={12} />
+              </button>
+            </div>
+          )}
+        </div>
       </>
     )
-  }, [state, refreshing, title, fetchTimeline, visibleTweets, currentPage, totalPages])
+  }
 
-  const showPaginationControls = state.tweets.length > 0 && !state.loading && !state.error && state.authenticated
+  const pauseLabel = isPaused ? 'Resume auto-scroll' : 'Pause auto-scroll'
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="flex items-center justify-between mb-2 px-1">
-        <span className="text-xs text-text-muted">
-          {config.timelineType === 'foryou' ? 'For You' : 'Following'}
-          <UpdatedAgo fetchedAt={fetchedAt} className="ml-2 text-[10px]" />
-        </span>
-        <div className="flex items-center gap-1">
-          {showPaginationControls && totalPages > 1 && (
-            <>
-              <button
-                onClick={handleTogglePause}
-                className="p-1.5 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150"
-                title={isPaused ? 'Resume auto-scroll' : 'Pause auto-scroll'}
-              >
-                {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-              </button>
-              <button
-                onClick={handleReset}
-                className="p-1.5 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150"
-                title="Reset to first page"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
+    <>
+      <WidgetSubtitle>{timelineType === 'foryou' ? 'For you' : 'Following'}</WidgetSubtitle>
+      <WidgetActions>
+        {pageCount > 1 && (
           <button
-            onClick={() => fetchTimeline(true)}
-            disabled={refreshing}
-            className="p-1.5 text-neutral hover:text-secondary hover:bg-surface rounded-button transition-all duration-150 disabled:opacity-50"
-            title="Refresh timeline"
+            type="button"
+            className="icon-btn"
+            title={pauseLabel}
+            aria-label={pauseLabel}
+            onClick={() => setIsPaused(!isPaused)}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            {isPaused ? <Play size={14} /> : <Pause size={14} />}
           </button>
-        </div>
-      </div>
-      {getContent}
-    </div>
+        )}
+        <button
+          type="button"
+          className="icon-btn"
+          title="Refresh timeline"
+          aria-label="Refresh timeline"
+          disabled={isLoading}
+          onClick={() => void load()}
+        >
+          <RefreshCw size={14} className={isLoading ? 'animate-spin' : ''} />
+        </button>
+      </WidgetActions>
+      {renderBody()}
+    </>
   )
-})
+}

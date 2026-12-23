@@ -1,26 +1,21 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Search, X } from 'lucide-react'
 
-import type { Page, Bookmark, BookmarkWidgetConfig } from '../types'
+import type { Bookmark, BookmarkWidgetConfig, Page } from '../types'
 import { BookmarkIcon } from './BookmarkIcon'
+import { isDialogOpen } from './Dialog'
 import { isEditableTarget } from '../utils/isEditableTarget'
 
 const MAX_RESULTS = 20
-
-const isHttpUrl = (url: string) => /^https?:\/\//i.test(url)
+const IS_MAC = /mac/i.test(navigator.platform)
 
 interface SearchResult {
+  key: string
   bookmark: Bookmark
   pageName: string
 }
 
-interface SearchBookmarksProps {
-  pages: Page[]
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  isMobile: boolean
-  takeover: boolean
-}
+const isHttpUrl = (url: string) => /^https?:\/\//i.test(url)
 
 function getDomain(url: string): string {
   try {
@@ -30,249 +25,177 @@ function getDomain(url: string): string {
   }
 }
 
+function findBookmarks(pages: Page[], query: string): SearchResult[] {
+  const needle = query.toLowerCase()
+  if (!needle) return []
+  return pages
+    .flatMap((page) =>
+      page.widgets
+        .filter(({ type }) => type === 'bookmark')
+        .flatMap((widget) =>
+          ((widget.config as BookmarkWidgetConfig).bookmarks ?? []).map((bookmark) => ({
+            key: `${widget.id}-${bookmark.id}`,
+            bookmark,
+            pageName: page.name,
+          }))
+        )
+    )
+    .filter(({ bookmark }) => `${bookmark.title}\n${bookmark.url}`.toLowerCase().includes(needle))
+    .slice(0, MAX_RESULTS)
+}
+
 function HighlightedText({ text, query }: { text: string; query: string }) {
-  if (!query) return <>{text}</>
-  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = new RegExp(escaped, 'i').exec(text)
-  if (!match) return <>{text}</>
+  const start = text.toLowerCase().indexOf(query.toLowerCase())
+  if (start === -1) return <>{text}</>
+  const end = start + query.length
   return (
     <>
-      {text.slice(0, match.index)}
-      <mark className="bg-transparent text-secondary font-semibold">{match[0]}</mark>
-      {text.slice(match.index + match[0].length)}
+      {text.slice(0, start)}
+      <mark className="bg-transparent text-accent-ink">{text.slice(start, end)}</mark>
+      {text.slice(end)}
     </>
   )
 }
 
-export function SearchBookmarks({ pages, open, onOpenChange, isMobile, takeover }: SearchBookmarksProps) {
+export function SearchBookmarks({ pages }: { pages: Page[] }) {
   const [query, setQuery] = useState('')
+  const [isOpen, setIsOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const containerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const buttonRef = useRef<HTMLButtonElement>(null)
 
   const trimmedQuery = query.trim()
+  const results = useMemo(() => findBookmarks(pages, trimmedQuery), [pages, trimmedQuery])
+  const selectedIndex = Math.min(activeIndex, Math.max(0, results.length - 1))
+  const showPanel = isOpen && trimmedQuery !== ''
 
-  const results = useMemo(() => {
-    const q = trimmedQuery.toLowerCase()
-    if (!q) return []
-
-    const matches: SearchResult[] = []
-    for (const page of pages) {
-      for (const widget of page.widgets) {
-        if (widget.type !== 'bookmark') continue
-        const bookmarks = (widget.config as BookmarkWidgetConfig).bookmarks || []
-        for (const bookmark of bookmarks) {
-          if (
-            bookmark.title.toLowerCase().includes(q) ||
-            bookmark.url.toLowerCase().includes(q)
-          ) {
-            matches.push({ bookmark, pageName: page.name })
-          }
-        }
-      }
-    }
-    return matches.slice(0, MAX_RESULTS)
-  }, [pages, trimmedQuery])
-
-  const closeSearch = useCallback(() => {
-    // If the input holds focus (e.g. Esc), return focus to the trigger so a
-    // keyboard user doesn't lose their place in the header.
-    const returnFocus = document.activeElement === inputRef.current
-    onOpenChange(false)
-    setQuery('')
-    setActiveIndex(0)
-    if (returnFocus) buttonRef.current?.focus()
-  }, [onOpenChange])
-
-  useEffect(() => {
-    if (open) {
-      inputRef.current?.focus()
-    }
-  }, [open])
-
-  // Two effects by design: reset to the first result on a new query, and clamp
-  // when synced data shrinks the result set without a query change.
-  useEffect(() => {
-    setActiveIndex(0)
-  }, [trimmedQuery])
-
-  useEffect(() => {
-    setActiveIndex((prev) => (prev >= results.length ? 0 : prev))
-  }, [results.length])
-
-  useEffect(() => {
-    if (!open) return
-
-    const handleClickOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        closeSearch()
-      }
-    }
-
-    document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
-  }, [open, closeSearch])
-
-  // "/" opens search from anywhere, mirroring the app's global key handlers
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== '/' || open) return
-      if (isEditableTarget(event.target)) return
+      const isShortcut = event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
+      const isSlash = event.key === '/' && !isEditableTarget(event.target)
+      if ((!isShortcut && !isSlash) || isDialogOpen()) return
       event.preventDefault()
-      onOpenChange(true)
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!containerRef.current?.contains(event.target as Node)) setIsOpen(false)
     }
 
     window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, onOpenChange])
+    document.addEventListener('pointerdown', handlePointerDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('pointerdown', handlePointerDown)
+    }
+  }, [])
 
   useEffect(() => {
-    const activeElement = listRef.current?.children[activeIndex] as HTMLElement | undefined
-    activeElement?.scrollIntoView({ block: 'nearest' })
-  }, [activeIndex, trimmedQuery])
-
-  const status = !open || !trimmedQuery
-    ? ''
-    : results.length === 0
-      ? 'No matching bookmarks'
-      : `${results.length} bookmark${results.length === 1 ? '' : 's'} found`
-
-  const activeDescendant = open && results[activeIndex]
-    ? `bookmark-search-option-${results[activeIndex].bookmark.id}`
-    : undefined
+    listRef.current?.children[selectedIndex]?.scrollIntoView({ block: 'nearest' })
+  }, [selectedIndex])
 
   const handleKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Escape') {
-      closeSearch()
+      if (query) setQuery('')
+      else inputRef.current?.blur()
       return
     }
     if (results.length === 0) return
-
     if (event.key === 'ArrowDown') {
       event.preventDefault()
-      setActiveIndex((prev) => (prev < results.length - 1 ? prev + 1 : 0))
+      setActiveIndex((selectedIndex + 1) % results.length)
     } else if (event.key === 'ArrowUp') {
       event.preventDefault()
-      setActiveIndex((prev) => (prev > 0 ? prev - 1 : results.length - 1))
+      setActiveIndex((selectedIndex - 1 + results.length) % results.length)
     } else if (event.key === 'Enter') {
       event.preventDefault()
-      const active = results[activeIndex]
-      if (active && isHttpUrl(active.bookmark.url)) {
-        window.open(active.bookmark.url, '_blank', 'noopener,noreferrer')
-      }
+      const { url } = results[selectedIndex].bookmark
+      if (isHttpUrl(url)) window.open(url, '_blank', 'noopener,noreferrer')
     }
   }
 
-  const renderResultRow = (result: SearchResult, index: number) => {
-    const safe = isHttpUrl(result.bookmark.url)
-    return (
-      <a
-        key={result.bookmark.id}
-        id={`bookmark-search-option-${result.bookmark.id}`}
-        href={safe ? result.bookmark.url : undefined}
-        onClick={safe ? undefined : (e) => e.preventDefault()}
-        target="_blank"
-        rel="noopener noreferrer"
-        role="option"
-        tabIndex={-1}
-        aria-selected={index === activeIndex}
-        onMouseEnter={() => setActiveIndex(index)}
-        className={`flex items-center gap-2.5 px-2 py-2 rounded-lg transition-colors duration-100 ${
-          index === activeIndex ? 'bg-surface' : ''
-        }`}
-      >
-        <BookmarkIcon url={result.bookmark.url} icon={result.bookmark.icon} />
-        <div className="flex-1 min-w-0">
-          <div className="text-sm font-medium text-text truncate">
-            <HighlightedText text={result.bookmark.title} query={trimmedQuery} />
-          </div>
-          <div className="text-xs text-text-muted truncate">
-            {getDomain(result.bookmark.url)}
-          </div>
-        </div>
-        <span className="flex-shrink-0 px-1.5 py-0.5 text-[10px] font-medium text-text-muted bg-surface border border-border-subtle/60 rounded max-w-20 truncate">
-          {result.pageName}
-        </span>
-      </a>
-    )
-  }
-
   return (
-    <div
-      ref={containerRef}
-      className={`relative flex items-center ${takeover ? 'flex-1' : ''}`}
-    >
-      <span className="sr-only" role="status" aria-live="polite">{status}</span>
-
-      {open && (
-        <div
-          className={`relative origin-right animate-expand-in ${
-            isMobile ? 'flex-1 mr-2' : 'w-64 mr-1.5'
-          }`}
+    <div ref={containerRef} className="search-wrap" role="search">
+      <Search size={14} strokeWidth={1.75} aria-hidden="true" />
+      <input
+        ref={inputRef}
+        type="search"
+        className="search-input"
+        placeholder="Search bookmarks"
+        aria-label="Search bookmarks"
+        role="combobox"
+        aria-expanded={showPanel}
+        aria-controls="bookmark-search-results"
+        aria-activedescendant={showPanel && results.length > 0 ? `bookmark-search-${selectedIndex}` : undefined}
+        autoComplete="off"
+        value={query}
+        onFocus={() => setIsOpen(true)}
+        onChange={(event) => {
+          setQuery(event.target.value)
+          setActiveIndex(0)
+          setIsOpen(true)
+        }}
+        onKeyDown={handleKeyDown}
+      />
+      {query ? (
+        <button
+          type="button"
+          className="icon-btn absolute right-1.5"
+          aria-label="Clear search"
+          onClick={() => {
+            setQuery('')
+            inputRef.current?.focus()
+          }}
         >
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-text-muted pointer-events-none" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Search bookmarks..."
-            role="combobox"
-            aria-expanded={results.length > 0}
-            aria-controls={results.length > 0 ? 'bookmark-search-results' : undefined}
-            aria-activedescendant={activeDescendant}
-            aria-label="Search bookmarks across all pages"
-            className={`w-full pl-8 pr-7 bg-background border border-border rounded-input focus:outline-none focus:ring-2 focus:ring-secondary/20 focus:border-secondary transition-all duration-100 ${
-              isMobile ? 'py-2 text-base' : 'py-1.5 text-sm'
-            }`}
-          />
-          {query && (
-            <button
-              onClick={() => { setQuery(''); inputRef.current?.focus() }}
-              className="absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 flex items-center justify-center text-text-muted hover:text-text rounded transition-colors"
-              title="Clear search"
-              aria-label="Clear search"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
+          {/* The wrapper positions its direct svg children, so this one is nested. */}
+          <X size={14} className="!static" />
+        </button>
+      ) : (
+        <span className="kbd-hint" aria-hidden="true">
+          {IS_MAC ? '⌘K' : 'Ctrl K'}
+        </span>
       )}
 
-      <button
-        ref={buttonRef}
-        onClick={() => { if (open) closeSearch(); else onOpenChange(true) }}
-        className={`p-2 rounded-button transition-all duration-150 ease-out ${
-          open
-            ? 'bg-secondary/15 text-secondary shadow-sm'
-            : 'text-text-muted hover:text-secondary hover:bg-surface'
-        }`}
-        title={open ? 'Close search' : 'Search bookmarks ( / )'}
-        aria-label={open ? 'Close search' : 'Search bookmarks'}
-        aria-expanded={open}
-      >
-        {open ? <X className="w-5 h-5" /> : <Search className="w-5 h-5" />}
-      </button>
+      <span className="sr-only" role="status">
+        {showPanel && results.length > 0 ? `${results.length} bookmarks found` : ''}
+      </span>
 
-      {open && results.length > 0 && (
-        <div
-          className={`absolute top-full mt-2 glass-dropdown rounded-card p-2 animate-dropdown-in z-50 ${
-            isMobile ? 'left-0 right-0' : 'right-0 w-80'
-          }`}
-        >
-          <div
-            ref={listRef}
-            id="bookmark-search-results"
-            role="listbox"
-            className={`overflow-y-auto space-y-0.5 scrollbar-thin ${
-              isMobile ? 'max-h-[60vh]' : 'max-h-80'
-            }`}
-          >
-            {results.map(renderResultRow)}
-          </div>
+      {showPanel && (
+        <div className="menu !absolute left-0 right-0 top-full mt-1.5">
+          {results.length === 0 ? (
+            <p className="px-2 py-3 text-center text-sm text-ink-secondary">No bookmarks match “{trimmedQuery}”</p>
+          ) : (
+            <div
+              ref={listRef}
+              id="bookmark-search-results"
+              role="listbox"
+              aria-label="Bookmarks"
+              className="scrollbar-thin max-h-80 overflow-y-auto"
+            >
+              {results.map(({ key, bookmark, pageName }, index) => (
+                <a
+                  key={key}
+                  id={`bookmark-search-${index}`}
+                  href={isHttpUrl(bookmark.url) ? bookmark.url : undefined}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={index === selectedIndex}
+                  onMouseMove={() => setActiveIndex(index)}
+                  className={`menu-item !cursor-pointer ${index === selectedIndex ? 'bg-subtle' : ''}`}
+                >
+                  <BookmarkIcon url={bookmark.url} title={bookmark.title} icon={bookmark.icon} size={20} />
+                  <span className="min-w-0 flex-1 truncate">
+                    <HighlightedText text={bookmark.title} query={trimmedQuery} />
+                    <span className="ml-2 text-xs font-normal text-ink-muted">{getDomain(bookmark.url)}</span>
+                  </span>
+                  <span className="chip chip-tag max-w-24 truncate">{pageName}</span>
+                </a>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

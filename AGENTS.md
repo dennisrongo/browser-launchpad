@@ -13,9 +13,10 @@ npm run dev          # Start development server with hot reload (port 8080)
 npm run build        # Production build (runs tsc then vite build)
 npm run lint         # Run ESLint on .ts/.tsx files
 npm run type         # TypeScript type check (no emit)
+npm run e2e          # Build, then run the Playwright suite in e2e/
 ```
 
-**No test framework is configured.** Do not create test files unless asked to set up testing first.
+Tests are Playwright end-to-end tests in `e2e/` that load the built extension. They use `dist/`, so build first when running `npx playwright test` directly. See "End-to-End Tests" in `README.md` for the fixtures, network stubs and the screenshot spec.
 
 ## Code Style Guidelines
 
@@ -47,8 +48,8 @@ import { logger } from '../utils/logger'
 | Utility files | camelCase.ts | `logger.ts`, `theme.ts` |
 | Types/Interfaces | PascalCase | `WidgetConfig`, `StorageResult` |
 | Functions | camelCase | `handleAddBookmark`, `fetchPageTitle` |
-| Constants | SCREAMING_SNAKE_CASE | `MAX_PAGES`, `DEFAULT_WIDGET_CONFIGS` |
-| CSS classes | kebab-case (Tailwind) | `glass-card`, `btn-primary` |
+| Constants | SCREAMING_SNAKE_CASE | `MAX_PAGES`, `MAX_TITLE_LENGTH` |
+| CSS classes | kebab-case | `widget`, `btn-primary` |
 
 ### TypeScript
 
@@ -67,7 +68,7 @@ export interface Widget {
 }
 
 // Good - discriminated union
-export type WidgetType = 'bookmark' | 'weather' | 'ai-chat' | 'clock'
+export type WidgetType = 'bookmark' | 'weather' | 'clock'
 
 // Good - type-only import
 import type { ThemeName } from '../utils/theme'
@@ -95,21 +96,17 @@ export function BookmarkWidget({ title: _title, config, onConfigChange }: Bookma
 
 ### Styling (Tailwind CSS)
 
-- Use Tailwind utility classes exclusively.
-- Custom theme values available: `bg-surface`, `text-text-muted`, `border-border`, `rounded-card`, `rounded-button`, `rounded-input`.
-- Use semantic color names: `primary`, `secondary`, `accent`, `surface`, `text`, `border`.
-- Custom button classes: `btn-primary`, `btn-secondary`, `btn-ghost`.
-- Custom card classes: `glass-card`, `glass-modal`, `glass-dropdown`.
-- Animations: `animate-fade-in`, `animate-modal-in`, `animate-dropdown-in`.
+- All colors, borders and shadows come from CSS variables at the top of `src/index.css`. `:root` is Modern Light and `.dark` is Dark Elegance; every other theme sets a page, a surface, an ink and an accent color, and the rest is mixed from those.
+- Never write a hex color in a component. Use the Tailwind names mapped to the variables in `tailwind.config.js`, or a class from `src/index.css`.
+- Reuse the shared classes before adding one: `widget`, `btn` with `btn-primary` / `btn-ghost` / `btn-danger` / `btn-sm`, `notice`, `divider`.
+- Reuse the shared components: `Dialog` and `ConfirmDialog`, `Menu`, `ServiceErrorState`, and the inputs in `FormControls.tsx`.
+- Use Tailwind utilities for one-off layout and spacing.
+- To add a theme, add it to `themeOptions` in `src/utils/theme.ts` and give it a `[data-theme]` block in `src/index.css`. `e2e/themes.spec.ts` fails if any text in it is hard to read; look at it with the screenshot spec. Use `--accent-ink`, not `--accent`, for text in the accent colour.
 
 ```typescript
-// Good - using semantic colors and custom values
-<button className="btn-primary px-4 py-2 rounded-button">
+<button type="button" className="btn btn-primary" onClick={onSave}>
   Save
 </button>
-
-// Good - responsive design
-<div className="grid gap-4 sm:gap-6 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
 ```
 
 ### Error Handling
@@ -154,7 +151,7 @@ const handleSave = async () => {
 ### Chrome Extension Specifics
 
 - **Manifest v3** - service worker, not background page.
-- **CSP Configuration:** Must be kept in sync between `public/manifest.json` and `newtab.html`.
+- **CSP Configuration:** Both apply at once, so an endpoint must be allowed in `public/manifest.json` and `newtab.html`.
 - **Chrome Storage API** is the only data storage mechanism (no localStorage, no IndexedDB).
 - When adding new API endpoints, update `connect-src` in both CSP locations.
 - Use `chrome.runtime.sendMessage()` for background communication.
@@ -173,7 +170,7 @@ if (response?.success) {
 src/
 ├── components/     # Reusable UI components (Header, Modal, etc.)
 ├── widgets/        # Widget implementations (BookmarkWidget, etc.)
-├── hooks/          # Custom React hooks (currently empty)
+├── hooks/          # Custom React hooks (useDashboard holds pages and settings)
 ├── services/       # API and storage services
 ├── types/          # TypeScript type definitions (index.ts)
 ├── utils/          # Utility functions (logger, theme, etc.)
@@ -186,9 +183,9 @@ src/
 
 1. Add type to `WidgetType` in `src/types/index.ts`.
 2. Create config interface in `src/types/index.ts`.
-3. Add to `DEFAULT_WIDGET_CONFIGS` and `DEFAULT_WIDGET_TITLES` in `App.tsx`.
-4. Create widget component in `src/widgets/NewWidget.tsx`.
-5. Add to widget type selector if applicable.
+3. Add its default config in `src/utils/defaults.ts`, and its name, description and icon in `src/utils/widgetTypes.ts`.
+4. Create the widget component in `src/widgets/NewWidget.tsx` and render it from `WidgetCard.tsx`.
+5. Add its settings to `src/components/widget-config/` if it has any.
 
 ### Do Not
 

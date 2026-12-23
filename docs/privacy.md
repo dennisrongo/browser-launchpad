@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Browser Launchpad**  
-Last updated: March 18, 2026
+Last updated: December 22, 2026
 
 ## Overview
 
@@ -15,7 +15,6 @@ All user data is stored locally on your device using Chrome's Storage API:
 
 - Widget configurations (bookmarks, notes, todos, clock settings)
 - Theme preferences and layout settings
-- API keys you provide for optional integrations
 
 **This data never leaves your device unless you explicitly enable Google Drive sync.**
 
@@ -33,7 +32,6 @@ We only request the minimum permissions necessary. We do not access your files, 
 When you use certain widgets, data is sent to third-party services:
 
 - **Weather Widget**: Your configured city name is sent to Open-Meteo (open-meteo.com)
-- **AI Chat Widget**: Your messages are sent to OpenAI
 
 These calls only occur when you actively use these features.
 
@@ -47,7 +45,6 @@ These calls only occur when you actively use these features.
 ## Data Storage & Security
 
 - All data is stored locally in Chrome's secure storage
-- API keys are encoded before storage
 - OAuth tokens are managed by Chrome's identity API
 - Google Drive backups are stored in a private app-specific folder only you can access
 
@@ -57,7 +54,7 @@ You can:
 
 - **Export your data**: Settings → Data → Export Data
 - **Delete your data**: Settings → Reset All Data
-- **Disconnect Google services**: Settings → Integrations → Disconnect
+- **Disconnect Google services**: Settings → Sync and backup → Disconnect
 
 ## Changes to This Policy
 

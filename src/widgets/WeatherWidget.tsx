@@ -1,278 +1,249 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+import { RefreshCw } from 'lucide-react'
+
+import type { WeatherDetailKey, WeatherWidgetConfig } from '../types'
+import { WidgetActions, WidgetSubtitle } from '../components/WidgetSlots'
+import { readWidgetCache, widgetCacheKey, writeWidgetCache } from '../services/widgetCache'
 import { logger } from '../utils/logger'
-import { useState, useEffect, useRef, type ReactNode } from 'react'
-import {
-  AlertTriangle,
-  ArrowUpDown,
-  CloudRain,
-  CloudSun,
-  Droplets,
-  MapPin,
-  RefreshCw,
-  Settings,
-  Sun,
-  Sunrise,
-  Sunset,
-  Thermometer,
-  Wind,
-} from 'lucide-react'
-import { WeatherDetailKey, WeatherWidgetConfig } from '../types'
 import {
   fetchWeather,
   formatClockTime,
-  formatCondition,
   formatForecastDay,
-  getWeatherEmoji,
   resolveWeatherDetails,
   WEATHER_DETAIL_OPTIONS,
-  type WeatherData,
 } from '../utils/weather'
-import { readWidgetCache, widgetCacheKey, writeWidgetCache } from '../services/widgetCache'
+import type { WeatherData } from '../utils/weather'
 
 interface WeatherWidgetProps {
   widgetId: string
-  title: string
   config: WeatherWidgetConfig
-  onConfigure?: () => void
+  onConfigure: () => void
 }
 
-const DETAIL_ICONS: Record<WeatherDetailKey, ReactNode> = {
-  feelsLike: <Thermometer className="w-3 h-3" />,
-  humidity: <Droplets className="w-3 h-3" />,
-  wind: <Wind className="w-3 h-3" />,
-  highLow: <ArrowUpDown className="w-3 h-3" />,
-  precipitation: <CloudRain className="w-3 h-3" />,
-  uvIndex: <Sun className="w-3 h-3" />,
-  sunrise: <Sunrise className="w-3 h-3" />,
-  sunset: <Sunset className="w-3 h-3" />,
+interface Reading {
+  data: WeatherData
+  fetchedAt: number
 }
 
-function getDetailValue(key: WeatherDetailKey, data: WeatherData, unitSymbol: string): string | null {
-  const degrees = (value: number | undefined) => (value === undefined ? null : `${value}°${unitSymbol}`)
+interface Result {
+  key: string
+  reading: Reading | null
+  error: string | null
+}
+
+const REFRESH_MS = 10 * 60 * 1000
+// Below 25%, below 50%, below 75% and higher. Spelled out so Tailwind keeps the classes.
+const RAIN_TONES = ['tone-1', 'tone-2', 'tone-3', 'tone-4']
+
+function getDetailValue(key: WeatherDetailKey, data: WeatherData): string | undefined {
+  const withUnit = (value: number | undefined, unit: string) => (value === undefined ? undefined : `${value}${unit}`)
 
   switch (key) {
     case 'feelsLike':
-      return degrees(data.feelsLike)
+      return withUnit(data.feelsLike, '°')
     case 'humidity':
-      return data.humidity === undefined ? null : `${data.humidity}%`
+      return withUnit(data.humidity, '%')
     case 'wind':
-      return data.windSpeed === undefined ? null : `${data.windSpeed} ${data.windUnit}`
-    case 'highLow':
-      return data.high === undefined || data.low === undefined ? null : `${data.high}° / ${data.low}°`
+      return withUnit(data.windSpeed, ` ${data.windUnit}`)
     case 'precipitation':
-      return data.precipitationChance === undefined ? null : `${data.precipitationChance}%`
+      return withUnit(data.precipitationChance, '%')
     case 'uvIndex':
-      return data.uvIndex === undefined ? null : String(data.uvIndex)
+      return withUnit(data.uvIndex, '')
     case 'sunrise':
-      return data.sunrise ? formatClockTime(data.sunrise) : null
+      return data.sunrise && formatClockTime(data.sunrise)
     case 'sunset':
-      return data.sunset ? formatClockTime(data.sunset) : null
+      return data.sunset && formatClockTime(data.sunset)
+    case 'highLow':
+      return undefined // part of the condition line
   }
 }
 
-export function WeatherWidget({ widgetId, title, config, onConfigure }: WeatherWidgetProps) {
+function RainMatrix({ hours }: { hours: WeatherData['hourlyRain'] }) {
+  if (hours.length === 0) return null
+  const peak = hours.reduce((highest, hour) => (hour.chance > highest.chance ? hour : highest))
+  const summary =
+    peak.chance === 0
+      ? `No rain expected in the next ${hours.length} hours`
+      : `Chance of rain, next ${hours.length} hours: up to ${peak.chance}% at ${formatClockTime(peak.time)}`
+
+  return (
+    <div className="weather-matrix shrink-0" role="img" aria-label={summary} title={summary}>
+      {hours.map(({ time, chance }) => (
+        <span
+          key={time}
+          className={`w-tile ${RAIN_TONES[Math.min(3, Math.floor(chance / 25))]}`}
+          title={`${formatClockTime(time)}: ${chance}% chance of rain`}
+        />
+      ))}
+    </div>
+  )
+}
+
+export function WeatherWidget({ widgetId, config, onConfigure }: WeatherWidgetProps) {
+  const city = config.city?.trim() ?? ''
   const units = config.units || 'celsius'
   const forecastDays = config.forecastDays ?? 0
-  const cacheKey = widgetCacheKey('weather', widgetId, config.city?.trim().toLowerCase(), units, forecastDays)
-  const cacheKeyRef = useRef(cacheKey)
-  cacheKeyRef.current = cacheKey
+  const cacheKey = widgetCacheKey('weather', widgetId, city.toLowerCase(), units, forecastDays)
+  const latestKeyRef = useRef(cacheKey)
+  latestKeyRef.current = cacheKey
 
-  const [data, setData] = useState<WeatherData | null>(() => readWidgetCache<WeatherData>(cacheKey)?.data ?? null)
-  const [updatedAt, setUpdatedAt] = useState<number | null>(() => readWidgetCache<WeatherData>(cacheKey)?.fetchedAt ?? null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<Result | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+  // A result for another city or unit is never shown, not even for one frame.
+  const { reading, error } =
+    result?.key === cacheKey ? result : { reading: readWidgetCache<WeatherData>(cacheKey), error: null }
 
-  const fetchWeatherData = async (showRefreshSpinner = false) => {
-    if (!config.city || config.city.trim() === '') {
-      setError(null)
-      setLoading(false)
-      return
-    }
-
-    if (showRefreshSpinner) {
-      setRefreshing(true)
-    } else {
-      setLoading(true)
-      setError(null)
-    }
-
-    const requestKey = cacheKey
+  const load = useCallback(async () => {
+    if (!city) return
+    setRefreshing(true)
+    let next: Pick<Result, 'error'> & { reading?: Reading }
     try {
-      const result = await fetchWeather(config.city, units, forecastDays)
-      const fetchedAt = writeWidgetCache('weather', widgetId, requestKey, result)
-      if (requestKey !== cacheKeyRef.current) return
-      setData(result)
-      setUpdatedAt(fetchedAt)
-      setError(null)
+      const data = await fetchWeather(city, units, forecastDays)
+      next = { reading: { data, fetchedAt: writeWidgetCache('weather', widgetId, cacheKey, data) }, error: null }
     } catch (err) {
-      if (requestKey !== cacheKeyRef.current) return
       logger.error('Failed to fetch weather:', err)
-      setError(err instanceof Error ? err.message : 'Failed to fetch weather data')
-    } finally {
-      if (requestKey === cacheKeyRef.current) {
-        setLoading(false)
-        setRefreshing(false)
-      }
+      next = { error: err instanceof Error ? err.message : 'Failed to fetch weather data' }
     }
-  }
+    if (latestKeyRef.current !== cacheKey) return
+    setResult((previous) => ({
+      key: cacheKey,
+      reading: next.reading ?? (previous?.key === cacheKey ? previous.reading : readWidgetCache<WeatherData>(cacheKey)),
+      error: next.error,
+    }))
+    setRefreshing(false)
+  }, [cacheKey, city, forecastDays, units, widgetId])
 
   useEffect(() => {
     const hit = readWidgetCache<WeatherData>(cacheKey)
-    if (hit) {
-      setData(hit.data)
-      setUpdatedAt(hit.fetchedAt)
-      setError(null)
-      setLoading(false)
-      setRefreshing(false)
-      if (!hit.fresh) fetchWeatherData(true)
-      return
+    setResult({ key: cacheKey, reading: hit, error: null })
+    setRefreshing(false)
+    if (!hit?.fresh) void load()
+
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible' && !readWidgetCache(cacheKey)?.fresh) void load()
     }
-    setData(null)
-    setUpdatedAt(null)
-    fetchWeatherData()
-  }, [cacheKey])
+    const interval = setInterval(refreshIfVisible, REFRESH_MS)
+    document.addEventListener('visibilitychange', refreshIfVisible)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', refreshIfVisible)
+    }
+  }, [cacheKey, load])
 
-  useEffect(() => {
-    if (!config.city || config.city.trim() === '') return
-
-    const interval = setInterval(() => {
-      fetchWeatherData(true)
-    }, 10 * 60 * 1000)
-
-    return () => clearInterval(interval)
-  }, [config.city, units, forecastDays])
-
-  if (!config.city || config.city.trim() === '') {
+  if (!city) {
     return (
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={onConfigure}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            onConfigure?.()
-          }
-        }}
-        aria-label="Configure city"
-        className="flex flex-col items-center justify-center h-full rounded-lg cursor-pointer hover-row focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-      >
-        <div className="status-badge status-badge-muted mb-3">
-          <CloudSun className="w-5 h-5 text-secondary" strokeWidth={1.75} />
-        </div>
-        <h3 className="text-sm font-semibold mb-1">{title}</h3>
-        <p className="text-text-secondary text-xs mb-3">Pick a city to see its weather</p>
-        <span className="btn-primary text-xs !px-3.5 !py-1.5 flex items-center gap-1.5">
-          <Settings className="w-3 h-3" />
+      <div className="empty">
+        <p className="empty-title">No city yet</p>
+        <p className="empty-text">Pick a city to see its weather</p>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onConfigure}>
           Configure city
-        </span>
-      </div>
-    )
-  }
-
-  if (loading || (!data && !error)) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full">
-        <div className="status-badge status-badge-muted mb-3">
-          <CloudSun className="w-5 h-5 text-secondary animate-pulse" strokeWidth={1.75} />
-        </div>
-        <p className="text-text-secondary text-xs">Loading weather...</p>
-      </div>
-    )
-  }
-
-  if (error && !data) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full px-2">
-        <div className="status-badge status-badge-danger mb-3">
-          <AlertTriangle className="w-5 h-5" strokeWidth={1.75} />
-        </div>
-        <h3 className="text-sm font-semibold mb-1">{title}</h3>
-        <p className="text-xs text-center text-text-secondary mb-3 max-w-[240px]">{error}</p>
-        <button
-          type="button"
-          onClick={() => fetchWeatherData()}
-          className="btn-secondary text-xs flex items-center gap-1"
-        >
-          <RefreshCw className="w-3 h-3" />
-          Retry
         </button>
       </div>
     )
   }
 
-  if (!data) return null
+  if (!reading && error && !refreshing) {
+    return (
+      <div className="empty" role="alert">
+        <p className="empty-title">No weather for {city}</p>
+        <p className="empty-text">{error}</p>
+        <div className="flex gap-1.5">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()}>
+            Retry
+          </button>
+          <button type="button" className="btn btn-plain btn-sm" onClick={onConfigure}>
+            Change city
+          </button>
+        </div>
+      </div>
+    )
+  }
 
-  const unitSymbol = units === 'celsius' ? 'C' : 'F'
-  const details = resolveWeatherDetails(config)
-  const visibleDetails = WEATHER_DETAIL_OPTIONS
-    .filter(({ key }) => details[key])
-    .map(({ key, label }) => ({ key, label, value: getDetailValue(key, data, unitSymbol) }))
-    .filter((item): item is { key: WeatherDetailKey; label: string; value: string } => item.value !== null)
+  if (!reading) {
+    return (
+      <div role="status">
+        <div className="skeleton h-[34px] w-16" />
+        <p className="weather-cond">Loading weather...</p>
+      </div>
+    )
+  }
+
+  const { data, fetchedAt } = reading
+  const shown = resolveWeatherDetails(config)
+  const details = WEATHER_DETAIL_OPTIONS.filter(({ key }) => shown[key]).flatMap(({ key, label }) => {
+    const value = getDetailValue(key, data)
+    return value === undefined ? [] : [{ key, label, value }]
+  })
+  const updatedAt = new Date(fetchedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
   return (
-    <div className="flex flex-col items-center h-full">
-      <div className="flex items-center justify-center gap-3 mb-2">
-        <span className="text-5xl leading-none">{getWeatherEmoji(data.condition, data.icon)}</span>
-        <div className="flex items-start leading-none">
-          <span className="text-5xl font-light tracking-tight text-text">{data.temperature}</span>
-          <span className="text-lg font-medium text-text-secondary mt-1.5 ml-0.5">°{unitSymbol}</span>
-        </div>
-      </div>
-      <h3 className="text-sm font-semibold text-text capitalize">{formatCondition(data.condition)}</h3>
-      <p className="flex items-center gap-1 text-xs text-text-muted mt-0.5">
-        <MapPin className="w-3 h-3" />
-        {data.location}
-      </p>
+    <>
+      <WidgetSubtitle>{data.location}</WidgetSubtitle>
+      <WidgetActions>
+        <button
+          type="button"
+          className="icon-btn"
+          title="Refresh"
+          aria-label="Refresh weather"
+          disabled={refreshing}
+          onClick={() => void load()}
+        >
+          <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
+        </button>
+      </WidgetActions>
 
-      {visibleDetails.length > 0 && (
-        <div className="weather-panel weather-stat-grid mt-4 w-full">
-          {visibleDetails.map(({ key, label, value }) => (
-            <div key={key} className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-text-muted">
-                {DETAIL_ICONS[key]}
-                <span className="truncate">{label}</span>
-              </div>
-              <div className="mt-0.5 text-sm font-semibold text-text truncate">{value}</div>
-            </div>
-          ))}
+      <div className="weather-top">
+        <div className="min-w-0">
+          <div className="weather-temp" title={`${data.temperature}°${units === 'celsius' ? 'C' : 'F'}`}>
+            <span>{data.temperature}</span>°
+          </div>
+          <div className="weather-cond">
+            <span className="inline-block first-letter:uppercase">{data.condition}</span>
+            {shown.highLow && data.high !== undefined && data.low !== undefined && ` · H ${data.high}° L ${data.low}°`}
+          </div>
         </div>
-      )}
+        <RainMatrix hours={data.hourlyRain} />
+      </div>
 
       {data.forecast.length > 0 && (
-        <div className="weather-panel flex w-full mt-3">
-          {data.forecast.map((day) => (
-            <div
-              key={day.date}
-              className="weather-forecast-day flex-1 min-w-0 flex flex-col items-center gap-1 py-2.5"
-              title={`${formatForecastDay(day.date)}: ${formatCondition(day.condition)}`}
-            >
-              <div className="text-[10px] uppercase tracking-wider text-text-muted">{formatForecastDay(day.date)}</div>
-              <div className="flex items-center justify-center h-6 text-xl leading-none">
-                {getWeatherEmoji(day.condition, day.icon)}
+        <div
+          className="weather-forecast mb-3"
+          style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(68px, 1fr))' }}
+        >
+          {data.forecast.map(({ date, condition, high, low, precipitationChance }) => {
+            const summary = [
+              condition,
+              low !== undefined && `low ${low}°`,
+              precipitationChance !== undefined && `${precipitationChance}% chance of rain`,
+            ]
+              .filter(Boolean)
+              .join(', ')
+            return (
+              <div key={date} className="forecast-day" title={`${formatForecastDay(date)}: ${summary}`}>
+                <span>{formatForecastDay(date)}</span>
+                <span className="sr-only">{summary}, high</span>
+                <span>{high ?? '--'}°</span>
               </div>
-              <div className="text-sm font-semibold text-text leading-none">{day.high}°</div>
-              <div className="text-xs text-text-muted leading-none">{day.low}°</div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
 
-      <div className="mt-auto pt-3 flex items-center gap-1 text-[10px] text-text-muted">
+      <div className="meta flex flex-wrap gap-x-3 gap-y-1">
+        {details.map(({ key, label, value }) => (
+          <span key={key}>
+            {label} <span className="text-ink-secondary">{value}</span>
+          </span>
+        ))}
         {error ? (
-          <span className="text-red-500" title={error}>Update failed</span>
-        ) : updatedAt ? (
-          <span>Updated {new Date(updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</span>
-        ) : null}
-        <button
-          onClick={() => fetchWeatherData(true)}
-          disabled={refreshing}
-          className="p-1 hover:text-secondary hover:bg-surface rounded-button transition-all duration-150 disabled:opacity-50 active:scale-95"
-          title="Refresh weather data"
-        >
-          <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
-        </button>
+          <span className="text-danger" title={error}>
+            Update failed, showing {updatedAt}
+          </span>
+        ) : (
+          <span>Updated {updatedAt}</span>
+        )}
       </div>
-    </div>
+    </>
   )
 }

@@ -19,5 +19,6 @@ export function UpdatedAgo({ fetchedAt, className }: UpdatedAgoProps) {
   const minutes = Math.floor((Math.max(now, fetchedAt) - fetchedAt) / MINUTE)
   if (minutes < 1) return null
 
-  return <span className={className}>Updated {minutes} min ago</span>
+  const age = minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`
+  return <span className={className}>Updated {age} ago</span>
 }

@@ -71,7 +71,3 @@ export function invalidateWidgetCacheType(type: WidgetCacheType): void {
     if (entry.type === type) entries.delete(key)
   }
 }
-
-export function clearWidgetCache(): void {
-  entries.clear()
-}

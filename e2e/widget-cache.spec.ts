@@ -90,7 +90,7 @@ async function stubDrive(context: BrowserContext) {
 }
 
 const card = (page: Page, title: string) =>
-  page.locator('.glass-card').filter({ has: page.getByText(title, { exact: true }) })
+  page.locator('.widget').filter({ has: page.getByText(title, { exact: true }) })
 
 const goToPage = async (page: Page, name: string) => {
   await page.getByRole('button', { name, exact: true }).click()

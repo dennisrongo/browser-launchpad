@@ -44,6 +44,10 @@ export async function stubWeather(context: BrowserContext, options: WeatherStubO
         is_day: 1,
         ...options.current,
       },
+      hourly: {
+        time: Array.from({ length: 16 }, (_, hour) => `2026-01-15T${String(hour + 8).padStart(2, '0')}:00`),
+        precipitation_probability: [5, 10, 30, 40, 55, 80, 90, 80, 60, 35, 30, 10, 5, 0, 0, 0],
+      },
       daily: {
         time: ['2026-01-15', '2026-01-16', '2026-01-17'],
         weather_code: [2, 61, 0],

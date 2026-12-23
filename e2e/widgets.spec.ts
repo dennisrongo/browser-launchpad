@@ -4,7 +4,7 @@ import { makePage, makeWidget, notesStorageKey } from './seed'
 import { stubGoogleAuth, stubGoogleCalendar, stubGoogleTasks, stubWeather } from './stubs'
 
 const card = (page: Page, title: string) =>
-  page.locator('.glass-card').filter({ has: page.getByText(title, { exact: true }) })
+  page.locator('.widget').filter({ has: page.getByText(title, { exact: true }) })
 
 test.describe('notes widget', () => {
   test('renders seeded markdown', async ({ seedStorage, openNewTab }) => {

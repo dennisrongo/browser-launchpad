@@ -1,4 +1,6 @@
+import type { Page, Settings } from '../types'
 import { logger } from '../utils/logger'
+
 /**
  * Chrome Storage Service
  *
@@ -13,6 +15,8 @@ export type StorageResult<T> = {
   data: T | null
   error: string | null
 }
+
+export type StorageWriteResult = { success: boolean; error: string | null }
 
 /**
  * Get data from Chrome storage
@@ -50,11 +54,33 @@ export function getFromStorage<T>(keys: string | string[] | Record<string, unkno
 }
 
 /**
- * Set data in Chrome storage
+ * Runs one read-modify-write at a time, across all tabs and the service worker.
+ * Locks do not nest: inside the task write with writeItems, never with setToStorage or updateStorage.
+ */
+export async function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
+  return navigator.locks.request('launchpad-storage', task)
+}
+
+/**
+ * Set data in Chrome storage. Waits for a Drive merge that is being written,
+ * so the merge can never overwrite an edit it has not seen.
  * @param items - Key-value pairs to store
  * @returns Promise with success status
  */
-export function setToStorage(items: Record<string, unknown>): Promise<{ success: boolean; error: string | null }> {
+export function setToStorage(items: Record<string, unknown>): Promise<StorageWriteResult> {
+  return withStorageLock(() => writeItems(items))
+}
+
+/** Changes one stored value based on its current value. */
+export function updateStorage<T>(key: string, update: (current: T | null) => T): Promise<StorageWriteResult> {
+  return withStorageLock(async () => {
+    const { data, error } = await getFromStorage<T>(key)
+    return error ? { success: false, error } : writeItems({ [key]: update(data) })
+  })
+}
+
+/** Writes without the lock: only for use inside withStorageLock. */
+export function writeItems(items: Record<string, unknown>): Promise<StorageWriteResult> {
   return new Promise((resolve) => {
     try {
       chrome.storage.local.set(items, () => {
@@ -89,7 +115,7 @@ export function setToStorage(items: Record<string, unknown>): Promise<{ success:
  * @param keys - Storage key(s) to remove
  * @returns Promise with success status
  */
-export function removeFromStorage(keys: string | string[]): Promise<{ success: boolean; error: string | null }> {
+export function removeFromStorage(keys: string | string[]): Promise<StorageWriteResult> {
   return new Promise((resolve) => {
     try {
       chrome.storage.local.remove(keys, () => {
@@ -105,32 +131,6 @@ export function removeFromStorage(keys: string | string[]): Promise<{ success: b
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error'
       logger.error('Chrome storage remove exception:', errorMessage)
-      resolve({ success: false, error: errorMessage })
-    }
-  })
-}
-
-/**
- * Clear all data from Chrome storage
- * WARNING: This will delete all stored data
- * @returns Promise with success status
- */
-export function clearStorage(): Promise<{ success: boolean; error: string | null }> {
-  return new Promise((resolve) => {
-    try {
-      chrome.storage.local.clear(() => {
-        if (chrome.runtime.lastError) {
-          logger.error('Chrome storage clear error:', chrome.runtime.lastError.message)
-          resolve({ success: false, error: chrome.runtime.lastError.message ?? null })
-          return
-        }
-
-        logger.info('All storage cleared')
-        resolve({ success: true, error: null })
-      })
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-      logger.error('Chrome storage clear exception:', errorMessage)
       resolve({ success: false, error: errorMessage })
     }
   })
@@ -161,91 +161,14 @@ export function onStorageChanged(
   }
 }
 
-/**
- * Verify storage is working by writing and reading test data
- * This is used for infrastructure testing
- * @returns Promise with verification result
- */
-export async function verifyStorageConnection(): Promise<{ connected: boolean; error: string | null }> {
-  const testKey = 'storage-connection-test'
-  const testValue = { timestamp: Date.now(), verified: true }
-
-  try {
-    // Write test data
-    const writeResult = await setToStorage({ [testKey]: testValue })
-    if (!writeResult.success) {
-      return { connected: false, error: `Write failed: ${writeResult.error}` }
-    }
-
-    // Read test data
-    const readResult = await getFromStorage<{ timestamp: number; verified: boolean }>(testKey)
-    if (readResult.error) {
-      return { connected: false, error: `Read failed: ${readResult.error}` }
-    }
-
-    if (!readResult.data) {
-      return { connected: false, error: 'Read returned null' }
-    }
-
-    // Verify data matches
-    if (readResult.data.timestamp !== testValue.timestamp || readResult.data.verified !== testValue.verified) {
-      return { connected: false, error: 'Data mismatch' }
-    }
-
-    // Clean up test data
-    await removeFromStorage(testKey)
-
-    return { connected: true, error: null }
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error'
-    return { connected: false, error: errorMessage }
-  }
-}
-
-// Page-specific storage operations
 export const pagesStorage = {
-  getAll: (): Promise<StorageResult<any[]>> => getFromStorage<any[]>('pages'),
-  set: (pages: any[]): Promise<{ success: boolean; error: string | null }> => setToStorage({ pages }),
-  add: (page: any): Promise<{ success: boolean; error: string | null }> => {
-    return getFromStorage<any[]>('pages').then((result) => {
-      const pages = result.data ?? []
-      pages.push(page)
-      return setToStorage({ pages })
-    })
-  },
-  update: (pageId: string, updates: Partial<any>): Promise<{ success: boolean; error: string | null }> => {
-    return getFromStorage<any[]>('pages').then((result) => {
-      const pages = result.data ?? []
-      const index = pages.findIndex((p) => p.id === pageId)
-      if (index === -1) {
-        return { success: false, error: 'Page not found' }
-      }
-      pages[index] = { ...pages[index], ...updates, updated_at: new Date().toISOString() }
-      return setToStorage({ pages })
-    })
-  },
-  delete: (pageId: string): Promise<{ success: boolean; error: string | null }> => {
-    return getFromStorage<any[]>('pages').then((result) => {
-      const pages = result.data ?? []
-      const filtered = pages.filter((p) => p.id !== pageId)
-      return setToStorage({ pages: filtered })
-    })
-  },
+  getAll: () => getFromStorage<Page[]>('pages'),
+  set: (pages: Page[]) => setToStorage({ pages }),
 }
 
-// Settings-specific storage operations
 export const settingsStorage = {
-  get: (): Promise<StorageResult<any>> => getFromStorage('settings'),
-  set: (settings: any): Promise<{ success: boolean; error: string | null }> => setToStorage({ settings }),
-}
-
-// Chat history storage operations
-export const chatHistoryStorage = {
-  get: (widgetId: string): Promise<StorageResult<any[]>> => getFromStorage(`chat-history-${widgetId}`),
-  set: (widgetId: string, messages: any[]): Promise<{ success: boolean; error: string | null }> =>
-    setToStorage({ [`chat-history-${widgetId}`]: messages }),
-  clear: (widgetId: string): Promise<{ success: boolean; error: string | null }> =>
-    removeFromStorage(`chat-history-${widgetId}`),
+  get: () => getFromStorage<Settings>('settings'),
+  set: (settings: Settings) => setToStorage({ settings }),
 }
 
 // Full chrome.storage keys for per-widget auxiliary data (notes content,
@@ -263,41 +186,26 @@ export const widgetAuxKeys = {
 export const todoListStorage = {
   get: <T = unknown>(widgetId: string): Promise<StorageResult<T>> =>
     getFromStorage<T>(widgetAuxKeys.todo(widgetId)),
-  set: (widgetId: string, config: unknown): Promise<{ success: boolean; error: string | null }> =>
+  set: (widgetId: string, config: unknown): Promise<StorageWriteResult> =>
     setToStorage({ [widgetAuxKeys.todo(widgetId)]: config }),
-  clear: (widgetId: string): Promise<{ success: boolean; error: string | null }> =>
+  clear: (widgetId: string): Promise<StorageWriteResult> =>
     removeFromStorage(widgetAuxKeys.todo(widgetId)),
 }
 
 export const pomodoroHistoryStorage = {
   get: <T = unknown>(widgetId: string): Promise<StorageResult<T>> =>
     getFromStorage<T>(widgetAuxKeys.pomodoroHistory(widgetId)),
-  set: (widgetId: string, history: unknown): Promise<{ success: boolean; error: string | null }> =>
+  set: (widgetId: string, history: unknown): Promise<StorageWriteResult> =>
     setToStorage({ [widgetAuxKeys.pomodoroHistory(widgetId)]: history }),
-  clear: (widgetId: string): Promise<{ success: boolean; error: string | null }> =>
+  clear: (widgetId: string): Promise<StorageWriteResult> =>
     removeFromStorage(widgetAuxKeys.pomodoroHistory(widgetId)),
 }
 
 export const notesStorage = {
   get: <T = unknown>(widgetId: string): Promise<StorageResult<T>> =>
     getFromStorage<T>(widgetAuxKeys.notes(widgetId)),
-  set: (widgetId: string, config: unknown): Promise<{ success: boolean; error: string | null }> =>
+  set: (widgetId: string, config: unknown): Promise<StorageWriteResult> =>
     setToStorage({ [widgetAuxKeys.notes(widgetId)]: config }),
-  clear: (widgetId: string): Promise<{ success: boolean; error: string | null }> =>
+  clear: (widgetId: string): Promise<StorageWriteResult> =>
     removeFromStorage(widgetAuxKeys.notes(widgetId)),
-}
-
-export default {
-  get: getFromStorage,
-  set: setToStorage,
-  remove: removeFromStorage,
-  clear: clearStorage,
-  onChanged: onStorageChanged,
-  verifyConnection: verifyStorageConnection,
-  pages: pagesStorage,
-  settings: settingsStorage,
-  chatHistory: chatHistoryStorage,
-  todoList: todoListStorage,
-  pomodoroHistory: pomodoroHistoryStorage,
-  notes: notesStorage,
 }

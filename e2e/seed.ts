@@ -35,6 +35,12 @@ export function makePage(widgets: Widget[], overrides: Partial<Page> = {}): Page
   }
 }
 
+/** A widget type that no longer exists, as older versions stored it. */
+export function makeAIChat(id: string, overrides: Partial<Widget> = {}): Widget {
+  const config = { messages: [{ id: 'm1', role: 'user', content: 'Old question' }], openaiApiKey: 'sk-legacy' }
+  return makeWidget('ai-chat' as WidgetType, config as unknown as WidgetConfig, { id, ...overrides })
+}
+
 export function notesStorageKey(widgetId: string): string {
   return `notes-notes-${widgetId}`
 }

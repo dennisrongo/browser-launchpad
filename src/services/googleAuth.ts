@@ -27,6 +27,7 @@ function classifyMessage(message: string): GoogleAuthErrorKind {
 
   if (
     lower.includes('invalid credentials') ||
+    lower.includes('invalid authentication credentials') ||
     lower.includes('credentials rejected') ||
     lower.includes('not signed in')
   ) {
@@ -39,7 +40,8 @@ function classifyMessage(message: string): GoogleAuthErrorKind {
     lower.includes('consent') ||
     lower.includes('invalid_scope') ||
     lower.includes('access_denied') ||
-    lower.includes('interaction_required')
+    lower.includes('not granted or revoked') ||
+    /interaction[ _]required/.test(lower)
   ) {
     return 'consent'
   }
@@ -48,7 +50,7 @@ function classifyMessage(message: string): GoogleAuthErrorKind {
     return 'unauthorized'
   }
 
-  if (lower === 'failed to fetch' || lower.includes('networkerror') || lower.includes('net::err')) {
+  if (lower === 'failed to fetch' || lower.includes('timed out') || lower.includes('networkerror') || lower.includes('net::err')) {
     return 'network'
   }
 

@@ -1,420 +1,307 @@
-import { useState, memo, useRef } from 'react'
-import { createPortal } from 'react-dom'
-import { Clock, Bookmark as BookmarkIcon, CloudSun, MessageSquare, Package, GripVertical, MoreVertical, Settings, Pencil, Copy, Trash2, Info, CheckSquare, Timer, Calendar, MoveRight, Plus, FileText, Twitter, LayoutDashboard, ListTodo } from 'lucide-react'
-import type { Widget, Bookmark } from '../types'
+import { memo, useMemo, useRef, useState } from 'react'
+import { Copy, EllipsisVertical, MoveRight, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
+
+import type {
+  Bookmark,
+  BookmarkWidgetConfig,
+  CalendarWidgetConfig,
+  ClockWidgetConfig,
+  GoogleTasksWidgetConfig,
+  KanbanWidgetConfig,
+  NotesWidgetConfig,
+  PomodoroWidgetConfig,
+  TodoWidgetConfig,
+  WeatherWidgetConfig,
+  Widget,
+  WidgetConfig,
+  XTimelineWidgetConfig,
+} from '../types'
+import { WidgetErrorBoundary } from './ErrorBoundary'
+import { Menu } from './Menu'
+import type { MenuItem } from './Menu'
+import { WidgetSlotsContext } from './WidgetSlots'
 import { MAX_TITLE_LENGTH } from '../utils/constants'
-import { ClockWidget } from '../widgets/ClockWidget'
 import { BookmarkWidget } from '../widgets/BookmarkWidget'
-import { WeatherWidget } from '../widgets/WeatherWidget'
-import { AIChatWidget } from '../widgets/AIChatWidget'
-import { TodoWidget } from '../widgets/TodoWidget'
-import { PomodoroWidget } from '../widgets/PomodoroWidget'
 import { CalendarWidget } from '../widgets/CalendarWidget'
-import { NotesWidget } from '../widgets/NotesWidget'
-import { XTimelineWidget } from '../widgets/XTimelineWidget'
-import { KanbanWidget } from '../widgets/KanbanWidget'
+import { ClockWidget } from '../widgets/ClockWidget'
 import { GoogleTasksWidget } from '../widgets/GoogleTasksWidget'
+import { KanbanWidget } from '../widgets/KanbanWidget'
+import { NotesWidget } from '../widgets/NotesWidget'
+import { PomodoroWidget } from '../widgets/PomodoroWidget'
+import { TodoWidget } from '../widgets/TodoWidget'
+import { WeatherWidget } from '../widgets/WeatherWidget'
+import { XTimelineWidget } from '../widgets/XTimelineWidget'
 
 interface WidgetCardProps {
   widget: Widget
-  pageWidgets?: Widget[]
-  onEdit?: (widgetId: string) => void
-  onEditTitle?: (widgetId: string) => void
-  onClone?: (widgetId: string) => void
-  onMove?: (widgetId: string) => void
-  onDelete?: (widgetId: string) => void
-  onConfigChange?: (widgetId: string, newConfig: any) => void
-  onBookmarkTransfer?: (sourceWidgetId: string, bookmark: Bookmark, targetWidgetId: string, targetIndex: number) => void
-  editingWidgetId?: string | null
-  editingWidgetTitle?: string
-  onTitleChange?: (widgetId: string, newTitle: string) => void
-  onSaveTitle?: (widgetId: string) => void
-  onTitleKeyDown?: (e: React.KeyboardEvent, widgetId: string) => void
-  draggedWidgetId?: string | null
-  onDragStart?: (widgetId: string) => void
-  onDragEnd?: () => void
-  onDragPrepare?: (widgetId: string) => void
+  index?: number
+  onEdit: (widgetId: string) => void
+  onRename: (widgetId: string, title: string) => void
+  onClone: (widgetId: string) => void
+  onMove: (widgetId: string) => void
+  onDelete: (widgetId: string) => void
+  onConfigChange: (widgetId: string, config: WidgetConfig) => void
+  onBookmarkTransfer: (
+    sourceWidgetId: string,
+    bookmark: Bookmark,
+    targetWidgetId: string,
+    targetIndex: number
+  ) => void
+  onDragStart: (widgetId: string) => void
+  onDragEnd: () => void
+  isDragging?: boolean
   isCollapsed?: boolean
+}
+
+type WidgetBodyProps = Pick<
+  WidgetCardProps,
+  'widget' | 'onEdit' | 'onConfigChange' | 'onBookmarkTransfer'
+> & {
+  showAddBookmark: boolean
+  onAddBookmarkClose: () => void
+}
+
+function WidgetBody({
+  widget,
+  onEdit,
+  onConfigChange,
+  onBookmarkTransfer,
+  showAddBookmark,
+  onAddBookmarkClose,
+}: WidgetBodyProps) {
+  const { id, title, config } = widget
+  const handleConfigChange = (next: WidgetConfig) => onConfigChange(id, next)
+
+  switch (widget.type) {
+    case 'clock':
+      return <ClockWidget config={config as ClockWidgetConfig} />
+    case 'bookmark':
+      return (
+        <BookmarkWidget
+          widgetId={id}
+          config={config as BookmarkWidgetConfig}
+          onConfigChange={handleConfigChange}
+          onBookmarkTransfer={(sourceId, bookmark, index) => onBookmarkTransfer(sourceId, bookmark, id, index)}
+          showAddForm={showAddBookmark}
+          onAddFormClose={onAddBookmarkClose}
+        />
+      )
+    case 'weather':
+      return (
+        <WeatherWidget
+          widgetId={id}
+          config={config as WeatherWidgetConfig}
+          onConfigure={() => onEdit(id)}
+        />
+      )
+    case 'todo':
+      return (
+        <TodoWidget
+          title={title}
+          widgetId={id}
+          config={config as TodoWidgetConfig}
+          onConfigChange={handleConfigChange}
+        />
+      )
+    case 'pomodoro':
+      return (
+        <PomodoroWidget
+          widgetId={id}
+          config={config as PomodoroWidgetConfig}
+          onConfigChange={handleConfigChange}
+        />
+      )
+    case 'calendar':
+      return (
+        <CalendarWidget
+          widgetId={id}
+          config={config as CalendarWidgetConfig}
+          onConfigChange={handleConfigChange}
+        />
+      )
+    case 'notes':
+      return (
+        <NotesWidget
+          title={title}
+          widgetId={id}
+          config={config as NotesWidgetConfig}
+          onConfigChange={handleConfigChange}
+        />
+      )
+    case 'x-timeline':
+      return <XTimelineWidget widgetId={id} config={config as XTimelineWidgetConfig} />
+    case 'kanban':
+      return (
+        <KanbanWidget config={config as KanbanWidgetConfig} onConfigChange={handleConfigChange} />
+      )
+    case 'google-tasks':
+      return (
+        <GoogleTasksWidget
+          widgetId={id}
+          config={config as GoogleTasksWidgetConfig}
+          onConfigChange={handleConfigChange}
+        />
+      )
+    default:
+      return (
+        <div className="empty">
+          <p className="empty-title">Unknown widget type</p>
+          <p className="empty-text">This widget was made with a newer version. Update the extension to see it.</p>
+        </div>
+      )
+  }
 }
 
 function WidgetCardComponent({
   widget,
-  pageWidgets = [],
+  index = 0,
   onEdit,
-  onEditTitle,
+  onRename,
   onClone,
   onMove,
   onDelete,
   onConfigChange,
   onBookmarkTransfer,
-  editingWidgetId,
-  editingWidgetTitle = '',
-  onTitleChange,
-  onSaveTitle,
-  onTitleKeyDown,
-  draggedWidgetId,
   onDragStart,
   onDragEnd,
-  onDragPrepare,
-  isCollapsed = false
+  isDragging = false,
+  isCollapsed = false,
 }: WidgetCardProps) {
-  const [showMenu, setShowMenu] = useState(false)
+  const [isMenuOpen, setIsMenuOpen] = useState(false)
   const [showAddBookmark, setShowAddBookmark] = useState(false)
-  const [menuPosition, setMenuPosition] = useState({ top: 0, left: 0 })
+  const [draftTitle, setDraftTitle] = useState<string | null>(null)
+  const [subtitle, setSubtitle] = useState<HTMLElement | null>(null)
+  const [actions, setActions] = useState<HTMLElement | null>(null)
+  const cardRef = useRef<HTMLElement>(null)
   const menuButtonRef = useRef<HTMLButtonElement>(null)
-  const cardRef = useRef<HTMLDivElement>(null)
-  const isEditing = editingWidgetId === widget.id
-  const isDragging = draggedWidgetId === widget.id
+  const slots = useMemo(() => ({ subtitle, actions }), [subtitle, actions])
+  const isRenaming = draftTitle !== null
 
-  const updateMenuPosition = () => {
-    if (menuButtonRef.current) {
-      const rect = menuButtonRef.current.getBoundingClientRect()
-      const menuWidth = 176
-      const padding = 8
-      
-      let left = rect.right - menuWidth
-      
-      if (left < padding) {
-        left = padding
-      } else if (left + menuWidth > window.innerWidth - padding) {
-        left = window.innerWidth - menuWidth - padding
-      }
-      
-      setMenuPosition({
-        top: rect.bottom + 4,
-        left,
-      })
-    }
+  const finishRename = (save: boolean) => {
+    const title = draftTitle?.trim()
+    if (save && title && title !== widget.title) onRename(widget.id, title)
+    setDraftTitle(null)
   }
 
-  const renderWidget = () => {
-    switch (widget.type) {
-      case 'clock':
-        return <ClockWidget title={widget.title} config={widget.config as any} />
-      case 'bookmark':
-        return (
-          <BookmarkWidget
-            title={widget.title}
-            widgetId={widget.id}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-            onBookmarkTransfer={(sourceWidgetId, bookmark, targetIndex) => onBookmarkTransfer?.(sourceWidgetId, bookmark, widget.id, targetIndex)}
-            showAddForm={showAddBookmark}
-            onAddFormClose={() => setShowAddBookmark(false)}
-          />
-        )
-      case 'weather':
-        return (
-          <WeatherWidget
-            widgetId={widget.id}
-            title={widget.title}
-            config={widget.config as any}
-            onConfigure={() => onEdit?.(widget.id)}
-          />
-        )
-      case 'ai-chat':
-        return (
-          <AIChatWidget
-            title={widget.title}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-            pageWidgets={pageWidgets}
-          />
-        )
-      case 'todo':
-        return (
-          <TodoWidget
-            title={widget.title}
-            widgetId={widget.id}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-          />
-        )
-      case 'pomodoro':
-        return (
-          <PomodoroWidget
-            title={widget.title}
-            config={widget.config as any}
-            onConfigChange={(newConfig: any) => onConfigChange?.(widget.id, newConfig)}
-            widgetId={widget.id}
-          />
-        )
-      case 'calendar':
-        return (
-          <CalendarWidget
-            widgetId={widget.id}
-            title={widget.title}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-          />
-        )
-      case 'notes':
-        return (
-          <NotesWidget
-            title={widget.title}
-            widgetId={widget.id}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-          />
-        )
-      case 'x-timeline':
-        return <XTimelineWidget widgetId={widget.id} title={widget.title} config={widget.config as any} />
-      case 'kanban':
-        return (
-          <KanbanWidget
-            title={widget.title}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-          />
-        )
-      case 'google-tasks':
-        return (
-          <GoogleTasksWidget
-            widgetId={widget.id}
-            title={widget.title}
-            config={widget.config as any}
-            onConfigChange={(newConfig) => onConfigChange?.(widget.id, newConfig)}
-          />
-        )
-      default:
-        return (
-          <div className="flex flex-col items-center justify-center h-full">
-            <div className="w-12 h-12 rounded-xl bg-surface flex items-center justify-center mb-3">
-              <Package className="w-6 h-6 text-text-muted" />
-            </div>
-            <p className="text-text-secondary text-sm">Unknown widget type</p>
-          </div>
-        )
-    }
-  }
-
-  const getWidgetIcon = () => {
-    switch (widget.type) {
-      case 'clock':
-        return <Clock className="w-4 h-4" />
-      case 'bookmark':
-        return <BookmarkIcon className="w-4 h-4" />
-      case 'weather':
-        return <CloudSun className="w-4 h-4" />
-      case 'ai-chat':
-        return <MessageSquare className="w-4 h-4" />
-      case 'todo':
-        return <CheckSquare className="w-4 h-4" />
-      case 'pomodoro':
-        return <Timer className="w-4 h-4" />
-      case 'calendar':
-        return <Calendar className="w-4 h-4" />
-      case 'notes':
-        return <FileText className="w-4 h-4" />
-      case 'x-timeline':
-        return <Twitter className="w-4 h-4" />
-      case 'kanban':
-        return <LayoutDashboard className="w-4 h-4" />
-      case 'google-tasks':
-        return <ListTodo className="w-4 h-4" />
-      default:
-        return <Package className="w-4 h-4" />
-    }
-  }
-
-  const hasAIContext = widget.type === 'ai-chat' && pageWidgets.some(w => 
-    (w.type === 'bookmark' && (w.config as any).bookmarks?.length > 0) ||
-    (w.type === 'todo' && (w.config as any).items?.some((i: any) => !i.archived)) ||
-    (w.type === 'weather' && (w.config as any).city) ||
-    w.type === 'clock'
-  )
+  const menuItems: MenuItem[] = [
+    ...(widget.type === 'bookmark'
+      ? [{ label: 'Add bookmark', icon: <Plus size={14} />, onSelect: () => setShowAddBookmark(true) }]
+      : []),
+    {
+      label: 'Configure',
+      icon: <Settings size={14} />,
+      separatorBefore: widget.type === 'bookmark',
+      onSelect: () => onEdit(widget.id),
+    },
+    { label: 'Rename', icon: <Pencil size={14} />, onSelect: () => setDraftTitle(widget.title) },
+    { label: 'Move', icon: <MoveRight size={14} />, onSelect: () => onMove(widget.id) },
+    { label: 'Clone', icon: <Copy size={14} />, onSelect: () => onClone(widget.id) },
+    {
+      label: 'Delete',
+      icon: <Trash2 size={14} />,
+      danger: true,
+      separatorBefore: true,
+      onSelect: () => onDelete(widget.id),
+    },
+  ]
 
   return (
-    <div
+    <article
       ref={cardRef}
-      draggable={!isEditing}
-      onDragStart={(e) => {
-        if (isEditing) return
-        e.stopPropagation()
-        e.dataTransfer.effectAllowed = 'move'
-        onDragStart?.(widget.id)
-      }}
-      onDragEnd={(e) => {
-        e.stopPropagation()
-        onDragEnd?.()
-      }}
-      className={`
-        group relative glass-card rounded-card
-        transition-all duration-150 ease-out overflow-hidden
-        hover:shadow-glass-hover cursor-grab active:cursor-grabbing
-        shadow-glass
-        ${isCollapsed ? 'widget-card-collapsed' : ''}
-        ${isDragging ? 'widget-dragging' : ''}
-      `}
+      style={{ '--i': index + 1 } as React.CSSProperties}
+      className={[
+        'widget',
+        isCollapsed && 'widget-card-collapsed',
+        isDragging && 'widget-dragging',
+      ]
+        .filter(Boolean)
+        .join(' ')}
     >
-      <div className="widget-header relative flex items-center justify-between px-4 py-3">
-        <div className="flex items-center gap-2.5 flex-1">
-          {!isEditing && (
-            <div
-              className="cursor-grab active:cursor-grabbing"
-              onMouseDown={() => onDragPrepare?.(widget.id)}
-            >
-              <GripVertical className="w-4 h-4 text-text-muted opacity-0 group-hover:opacity-100 transition-opacity duration-200" />
-            </div>
-          )}
-          <div className="widget-icon-chip pointer-events-none">
-            {getWidgetIcon()}
-          </div>
-          {isEditing ? (
-            <input
-              type="text"
-              value={editingWidgetTitle}
-              onChange={(e) => onTitleChange?.(widget.id, e.target.value)}
-              onKeyDown={(e) => onTitleKeyDown?.(e, widget.id)}
-              onBlur={() => onSaveTitle?.(widget.id)}
-              onMouseDown={(e) => e.stopPropagation()}
-              className="input-base flex-1 py-1 text-sm font-semibold"
-              autoFocus
-              maxLength={MAX_TITLE_LENGTH}
-            />
-          ) : (
-            <h3
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={() => onEdit?.(widget.id)}
-              className="font-semibold tracking-tight text-text hover:text-primary transition-colors duration-200 text-sm cursor-pointer"
-              title="Click to edit title"
-            >
+      <div
+        className={`widget-head ${isRenaming ? '' : 'cursor-grab active:cursor-grabbing'}`}
+        draggable={!isRenaming}
+        onDragStart={(event) => {
+          event.stopPropagation()
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData('text/plain', widget.id)
+          const card = cardRef.current
+          if (card) {
+            const rect = card.getBoundingClientRect()
+            event.dataTransfer.setDragImage(card, event.clientX - rect.left, event.clientY - rect.top)
+          }
+          onDragStart(widget.id)
+        }}
+        onDragEnd={(event) => {
+          event.stopPropagation()
+          onDragEnd()
+        }}
+      >
+        {isRenaming ? (
+          <input
+            type="text"
+            className="input mr-2 !h-6 !rounded-chip !px-1.5 font-semibold"
+            value={draftTitle}
+            maxLength={MAX_TITLE_LENGTH}
+            aria-label="Widget title"
+            autoFocus
+            onFocus={(event) => event.target.select()}
+            onChange={(event) => setDraftTitle(event.target.value)}
+            onBlur={() => finishRename(true)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') finishRename(true)
+              if (event.key === 'Escape') finishRename(false)
+            }}
+          />
+        ) : (
+          <h2 className="widget-title min-w-0">
+            <span className="truncate" title={widget.title} onDoubleClick={() => setDraftTitle(widget.title)}>
               {widget.title}
-            </h3>
-          )}
-        </div>
-        {!isEditing && (
-          <div className="flex items-center gap-2">
-            {hasAIContext && (
-              <span className="text-xs px-2 py-0.5 rounded flex items-center gap-1 badge-accent pointer-events-none" title="This chat is context-aware and can reference your widgets">
-                <Info className="w-3 h-3" />
-                Context
-              </span>
-            )}
-            <div className="relative">
-            <button
-              ref={menuButtonRef}
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation()
-                e.preventDefault()
-              }}
-              onClick={(e) => {
-                e.stopPropagation()
-                if (!showMenu) updateMenuPosition()
-                setShowMenu(!showMenu)
-              }}
-              className="p-1.5 text-text-muted hover:text-text hover:bg-surface rounded-button transition-all duration-200"
-              title="Widget options"
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
-            {showMenu && createPortal(
-              <>
-                <div
-                  className="fixed inset-0 z-50"
-                  onClick={() => setShowMenu(false)}
-                />
-                <div
-                  className="fixed w-44 bg-surface-elevated rounded-card shadow-lg border border-border-subtle animate-dropdown-in origin-top-right z-50"
-                  style={{ top: menuPosition.top, left: menuPosition.left }}
-                >
-                  <div className="py-1.5">
-                    {widget.type === 'bookmark' && (
-                      <>
-                        <button
-                          onClick={() => {
-                            setShowAddBookmark(true)
-                            setShowMenu(false)
-                          }}
-                          className="w-full px-3 py-2 text-left text-sm hover:bg-primary/5 transition-colors duration-100 flex items-center gap-2.5 text-text rounded-lg mx-1"
-                        >
-                          <Plus className="w-4 h-4 text-text-muted" />
-                          Add Bookmark
-                        </button>
-                        <div className="my-1.5 mx-3 border-t border-border-subtle/60" />
-                      </>
-                    )}
-                    <button
-                      onClick={() => {
-                        onEdit?.(widget.id)
-                        setShowMenu(false)
-                      }}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-primary/5 transition-colors duration-100 flex items-center gap-2.5 text-text rounded-lg mx-1"
-                    >
-                      <Settings className="w-4 h-4 text-text-muted" />
-                      Configure
-                    </button>
-                    <button
-                      onClick={() => {
-                        onMove?.(widget.id)
-                        setShowMenu(false)
-                      }}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-primary/5 transition-colors duration-100 flex items-center gap-2.5 text-text rounded-lg mx-1"
-                    >
-                      <MoveRight className="w-4 h-4 text-text-muted" />
-                      Move
-                    </button>
-                    <button
-                      onClick={() => {
-                        onEditTitle?.(widget.id)
-                        setShowMenu(false)
-                      }}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-primary/5 transition-colors duration-100 flex items-center gap-2.5 text-text rounded-lg mx-1"
-                    >
-                      <Pencil className="w-4 h-4 text-text-muted" />
-                      Edit Title
-                    </button>
-                    <button
-                      onClick={() => {
-                        onClone?.(widget.id)
-                        setShowMenu(false)
-                      }}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-primary/5 transition-colors duration-100 flex items-center gap-2.5 text-text rounded-lg mx-1"
-                    >
-                      <Copy className="w-4 h-4 text-text-muted" />
-                      Clone
-                    </button>
-                    <div className="my-1.5 mx-3 border-t border-border-subtle/60" />
-                    <button
-                      onClick={() => {
-                        onDelete?.(widget.id)
-                        setShowMenu(false)
-                      }}
-                      className="w-full px-3 py-2 text-left text-sm hover:bg-red-500/10 transition-colors duration-100 flex items-center gap-2.5 text-red-500 rounded-lg mx-1"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              </>,
-              document.body
-            )}
-            </div>
-          </div>
+            </span>
+            <span ref={setSubtitle} className="widget-subtitle truncate empty:hidden" />
+          </h2>
         )}
+        <div className="flex shrink-0 items-center gap-0.5">
+          <span ref={setActions} className="contents" />
+          <button
+            ref={menuButtonRef}
+            type="button"
+            className="widget-menu"
+            title="Widget options"
+            aria-label={`${widget.title} options`}
+            aria-haspopup="menu"
+            aria-expanded={isMenuOpen}
+            onClick={() => setIsMenuOpen((open) => !open)}
+          >
+            <EllipsisVertical size={14} />
+          </button>
+        </div>
       </div>
 
-      <div 
-        className={`widget-content ${isCollapsed ? 'widget-content-collapsed' : ''}`}
-      >
-        {renderWidget()}
+      {isMenuOpen && (
+        <Menu
+          anchorRef={menuButtonRef}
+          items={menuItems}
+          label={`${widget.title} options`}
+          onClose={() => setIsMenuOpen(false)}
+        />
+      )}
+
+      <div className={`widget-content ${isCollapsed ? 'widget-content-collapsed' : ''}`}>
+        <WidgetSlotsContext.Provider value={slots}>
+          <WidgetErrorBoundary>
+            <WidgetBody
+              widget={widget}
+              onEdit={onEdit}
+              onConfigChange={onConfigChange}
+              onBookmarkTransfer={onBookmarkTransfer}
+              showAddBookmark={showAddBookmark}
+              onAddBookmarkClose={() => setShowAddBookmark(false)}
+            />
+          </WidgetErrorBoundary>
+        </WidgetSlotsContext.Provider>
       </div>
-    </div>
+    </article>
   )
 }
 
-export const WidgetCard = memo(WidgetCardComponent, (prevProps, nextProps) => {
-  return (
-    prevProps.widget.id === nextProps.widget.id &&
-    prevProps.widget.type === nextProps.widget.type &&
-    prevProps.widget.title === nextProps.widget.title &&
-    prevProps.editingWidgetId === nextProps.editingWidgetId &&
-    prevProps.editingWidgetTitle === nextProps.editingWidgetTitle &&
-    prevProps.draggedWidgetId === nextProps.draggedWidgetId &&
-    prevProps.isCollapsed === nextProps.isCollapsed &&
-    prevProps.pageWidgets?.length === nextProps.pageWidgets?.length &&
-    JSON.stringify(prevProps.widget.config) === JSON.stringify(nextProps.widget.config)
-  )
-})
+export const WidgetCard = memo(WidgetCardComponent)
