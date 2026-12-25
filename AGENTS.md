@@ -9,14 +9,14 @@ Browser Launchpad is a Chrome Extension (Manifest v3) that replaces the new tab 
 ## Build Commands
 
 ```bash
-npm run dev          # Start development server with hot reload (port 8080)
+npm run dev          # Rebuild dist/ on every change (vite build --watch)
 npm run build        # Production build (runs tsc then vite build)
 npm run lint         # Run ESLint on .ts/.tsx files
 npm run type         # TypeScript type check (no emit)
 npm run e2e          # Build, then run the Playwright suite in e2e/
 ```
 
-Tests are Playwright end-to-end tests in `e2e/` that load the built extension. They use `dist/`, so build first when running `npx playwright test` directly. See "End-to-End Tests" in `README.md` for the fixtures, network stubs and the screenshot spec.
+Tests are Playwright end-to-end tests in `e2e/` that load the built extension. They use `dist/`, so build first when running `npx playwright test` directly. See "End-to-End Tests" in `docs/DEVELOPMENT.md` for the fixtures, network stubs and the screenshot spec.
 
 ## Code Style Guidelines
 
