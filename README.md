@@ -19,7 +19,7 @@
   <a href="https://github.com/dennisrongo/browser-launchpad/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/dennisrongo/browser-launchpad?label=release&color=2ea043"></a>
   <img alt="Chrome extension, Manifest V3" src="https://img.shields.io/badge/Chrome-Manifest_V3-4285F4?logo=googlechrome&logoColor=white">
   <img alt="React and TypeScript" src="https://img.shields.io/badge/React-TypeScript-3178C6?logo=react&logoColor=white">
-  <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2ea043">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2ea043"></a>
 </p>
 
 <p align="center">
@@ -135,7 +135,7 @@ Ideas and bugs are welcome: [open an issue](https://github.com/dennisrongo/brows
 
 ## License
 
-MIT
+[MIT](LICENSE)
 
 ---
 
